@@ -94,6 +94,30 @@ document.getElementById('erp-invoice-date').value = '2026-11-25';
 assert.equal(ctx.buildBody().exch_rate, null);
 """)
 
+    def test_preview_shows_usd_only(self):
+        # v2026.12.01.1：預覽只顯示美金，不顯示本幣金額欄與本幣合計（ml_amount / local_total 仍在 API 裡）
+        self._run(r"""
+ctx.renderPreview(preview({ exch_rate: 32.625, rate_source: 'sc', rate_required: false,
+  rate_hint: { sc: 32.625, currency: 30.385, sc_no: 'MO-2611009' },
+  lines: [{ row_no: 1, sc_no: 'MO-2611009', sc_row: 1, prod_id: 'P1', prod_name: 'X', qty_remain: 10, qty: 10,
+    price: 1.5, amount: 15, ml_amount: 489.38, warehouse: 'W1', stock: 99 }],
+  totals: { sum_qty: 10, total: 15, local_total: 489.38 } }));
+assert.ok(!html().includes('本幣'), html());
+assert.ok(!html().includes('489.38'), html());
+assert.ok(!/NTD|TWD|NT\$|台幣/.test(html()), html());
+assert.ok(html().includes('<th class="num">金額（USD）</th><th>倉別</th>'));
+assert.ok(html().includes('<strong>合計 USD 15</strong></div>'), html());
+assert.ok(html().includes('匯率 <span class="mono" id="erp-invoice-rate-text">32.625</span>'));
+ctx.renderPreview(preview({ currency: '', rate_source: 'sc', exch_rate: 32.625, rate_hint: { sc_no: 'MO-2611009' } }));
+assert.ok(html().includes('幣別 USD'));
+""")
+
+    def test_confirm_and_success_messages_have_no_local_amount(self):
+        js = (ROOT / "static" / "modules" / "erp_invoice.js").read_text(encoding="utf-8")
+        for bad in ("本幣", "local_total", "ml_amount", "NTD", "TWD", "台幣"):
+            self.assertNotIn(bad, js)
+        self.assertIn("幣別 ${_preview.currency}　匯率 ${_preview.exch_rate}　合計 ${fmt(_preview.totals?.total)}\\n", js)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -211,7 +211,7 @@ function hidePreview() {
 function renderPreview(r, error = "") {
   const p = el("erp-invoice-preview");
   const warn = (r.warnings || []).map(w => `<div class="erp-po-warn">${esc(w.message)}</div>`).join("");
-  const cur = esc(r.currency || "NTD");
+  const cur = esc(r.currency || "USD");
   const costText = r.update_cost === false ? '<span class="erp-receive-cost-off">不扣總成本</span>' : "扣總成本";
   const errorBox = error ? `<div id="erp-invoice-preview-error" class="erp-po-result is-error">❌ 預覽失敗：${esc(error)}（下方是上一次的預覽，不能照這份開立；修正後按 Enter 或「預覽」重試）</div>` : "";
   const blocked = Boolean(error) || r.rate_required || r.number_taken;
@@ -221,10 +221,10 @@ function renderPreview(r, error = "") {
     <div class="erp-po-hint">發票日期 ${ymd(r.inv_date)}${serialInput(r)}　幣別 ${cur}${rateText(r)}</div>
     ${warn}
     <div class="erp-po-table-wrap"><table class="erp-po-table">
-      <thead><tr><th>#</th><th>S/C</th><th>料號</th><th>品名</th><th class="num">未完成量</th><th class="num">數量</th><th class="num">單價（${cur}）</th><th class="num">金額（${cur}）</th><th class="num">本幣金額</th><th>倉別</th><th class="num">庫存</th></tr></thead>
-      <tbody>${r.lines.map(l => `<tr><td>${l.row_no}</td><td class="mono">${esc(l.sc_no)} #${l.sc_row}</td><td class="mono">${esc(l.prod_id)}</td><td>${esc(l.prod_name)}</td><td class="num">${fmt(l.qty_remain)}</td><td class="num">${fmt(l.qty)}</td><td class="num">${fmt(l.price)}</td><td class="num">${fmt(l.amount)}</td><td class="num">${fmt(l.ml_amount)}</td><td class="mono">${esc(l.warehouse)}</td><td class="num">${fmt(l.stock)}</td></tr>`).join("")}</tbody>
+      <thead><tr><th>#</th><th>S/C</th><th>料號</th><th>品名</th><th class="num">未完成量</th><th class="num">數量</th><th class="num">單價（${cur}）</th><th class="num">金額（${cur}）</th><th>倉別</th><th class="num">庫存</th></tr></thead>
+      <tbody>${r.lines.map(l => `<tr><td>${l.row_no}</td><td class="mono">${esc(l.sc_no)} #${l.sc_row}</td><td class="mono">${esc(l.prod_id)}</td><td>${esc(l.prod_name)}</td><td class="num">${fmt(l.qty_remain)}</td><td class="num">${fmt(l.qty)}</td><td class="num">${fmt(l.price)}</td><td class="num">${fmt(l.amount)}</td><td class="mono">${esc(l.warehouse)}</td><td class="num">${fmt(l.stock)}</td></tr>`).join("")}</tbody>
     </table></div>
-    <div class="erp-po-totals">數量 ${fmt(r.totals.sum_qty)}　<strong>合計 ${cur} ${fmt(r.totals.total)}</strong>　本幣 ${fmt(r.totals.local_total)}（匯率 ${fmt(r.exch_rate)}）</div>
+    <div class="erp-po-totals">數量 ${fmt(r.totals.sum_qty)}　<strong>合計 ${cur} ${fmt(r.totals.total)}</strong></div>
     <div class="erp-po-actions"><span class="spacer"></span><button class="btn btn-primary" id="btn-erp-invoice-create" type="button"${blocked ? ` disabled title="${error ? "預覽失敗，請重新預覽" : (r.number_taken ? "單號已存在，請改流水號" : "找不到匯率，請聯絡系統管理員")}"` : ""}>確認開立</button></div>`;
   p.hidden = false;
   el("btn-erp-invoice-create").addEventListener("click", handleCreate);
@@ -317,7 +317,7 @@ async function handleCreate() {
   // 寫入時帶預覽用的匯率，確保寫入金額與畫面一致
   body.exch_rate = Number(_preview.exch_rate);
   const tgt = targetText(_preview.target_label || _config?.label, _preview.is_production);
-  if (!window.confirm(`寫入：${tgt}${_preview.is_production ? "\n⚠ 這是正式公司（正航正式帳），會直接寫入正式資料。" : ""}\n確定要在「${tgt}」開立 Invoice 嗎？\nInvoice 單號 ${_preview.bill_no}${_preview.bill_serial_manual ? "（自填）" : "（自動，寫入當下若被佔用會順延）"}\n客戶 ${_preview.customer.id} ${_preview.customer.name}　發票日期 ${ymd(body.inv_date)}\n幣別 ${_preview.currency}　匯率 ${_preview.exch_rate}　合計 ${fmt(_preview.totals?.total)}　本幣 ${fmt(_preview.totals?.local_total)}\n寫入後無法從本系統修改或刪除。`)) return;
+  if (!window.confirm(`寫入：${tgt}${_preview.is_production ? "\n⚠ 這是正式公司（正航正式帳），會直接寫入正式資料。" : ""}\n確定要在「${tgt}」開立 Invoice 嗎？\nInvoice 單號 ${_preview.bill_no}${_preview.bill_serial_manual ? "（自填）" : "（自動，寫入當下若被佔用會順延）"}\n客戶 ${_preview.customer.id} ${_preview.customer.name}　發票日期 ${ymd(body.inv_date)}\n幣別 ${_preview.currency}　匯率 ${_preview.exch_rate}　合計 ${fmt(_preview.totals?.total)}\n寫入後無法從本系統修改或刪除。`)) return;
   _busy = true;
   const btn = el("btn-erp-invoice-create");
   if (btn) btn.disabled = true;
@@ -329,7 +329,7 @@ async function handleCreate() {
       r = await apiPost("/api/erp-invoice/create", { ...body, confirm: true });
     }
     result.className = "erp-po-result is-ok";
-    result.innerHTML = `✅ 已寫入 ${esc(r.target_label)}：Invoice <strong class="mono">${esc(r.bill_no)}</strong>，客戶 ${esc(r.customer.id)}，${esc(r.currency)} ${fmt(r.totals.total)}（本幣 ${fmt(r.totals.local_total)}）${r.closed_scs?.length ? `　已結案 S/C：${esc(r.closed_scs.join("、"))}` : ""} <button class="btn btn-sm" id="btn-erp-invoice-print-created" type="button">列印 ${esc(r.bill_no)}</button>`;
+    result.innerHTML = `✅ 已寫入 ${esc(r.target_label)}：Invoice <strong class="mono">${esc(r.bill_no)}</strong>，客戶 ${esc(r.customer.id)}，${esc(r.currency)} ${fmt(r.totals.total)}${r.closed_scs?.length ? `　已結案 S/C：${esc(r.closed_scs.join("、"))}` : ""} <button class="btn btn-sm" id="btn-erp-invoice-print-created" type="button">列印 ${esc(r.bill_no)}</button>`;
     result.hidden = false;
     el("btn-erp-invoice-print-created")?.addEventListener("click", event => printInvoice(r.bill_no, event.currentTarget));
     hidePreview();
