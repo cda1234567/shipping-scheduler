@@ -1197,27 +1197,32 @@ def commit_st_reconcile_stop_loss(
             "actor": "reconcile",
         })
 
-    updated_count = db.update_st_inventory_stock(
-        stock_updates,
-        reason=ST_RECONCILE_ADJUSTMENT_REASON,
-        actor="reconcile",
-    )
-    alignment_id = db.create_st_reconcile_alignment(
-        aligned_at=cutoff_for_anchor,
-        source_filename=source_filename or Path(path).name,
-        note=(
-            f"停損點模式：以庚霖實盤 {preview['source_columns']['physical']} 欄重設 ST 庫存基準（截止批次 {cutoff_label}）"
-            if cutoff_label
-            else f"停損點模式：以庚霖實盤 {preview['source_columns']['physical']} 欄重設 ST 庫存基準"
-        ),
-        parts=alignment_parts,
-        adjustments=adjustments,
-    )
-    absorbed = db.mark_inventory_history_absorbed(
-        alignment_id,
-        cutoff_for_anchor,
-        [row["part_number"] for row in alignment_parts],
-    )
+    # 三步同一個交易：任一步失敗整批 rollback，不留下只寫一半的庫存 / 對齊紀錄
+    with db.get_conn() as conn:
+        updated_count = db.update_st_inventory_stock(
+            stock_updates,
+            reason=ST_RECONCILE_ADJUSTMENT_REASON,
+            actor="reconcile",
+            conn=conn,
+        )
+        alignment_id = db.create_st_reconcile_alignment(
+            aligned_at=cutoff_for_anchor,
+            source_filename=source_filename or Path(path).name,
+            note=(
+                f"停損點模式：以庚霖實盤 {preview['source_columns']['physical']} 欄重設 ST 庫存基準（截止批次 {cutoff_label}）"
+                if cutoff_label
+                else f"停損點模式：以庚霖實盤 {preview['source_columns']['physical']} 欄重設 ST 庫存基準"
+            ),
+            parts=alignment_parts,
+            adjustments=adjustments,
+            conn=conn,
+        )
+        absorbed = db.mark_inventory_history_absorbed(
+            alignment_id,
+            cutoff_for_anchor,
+            [row["part_number"] for row in alignment_parts],
+            conn=conn,
+        )
     summary = {
         "alignment_id": alignment_id,
         "aligned_at": cutoff_for_anchor,

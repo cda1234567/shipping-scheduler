@@ -20,6 +20,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from .. import database as db
 from . import erp_stock, main_reader
+from .customer_supplied import is_customer_supplied
 from .erp_stock import ErpError, ErpUnavailable
 from .local_time import local_now
 
@@ -1357,6 +1358,7 @@ def list_rows(main_parts: Any = _UNSET) -> List[dict]:
             if _priority_listed(view, prec, cfg):
                 view["priority_extra"] = True
                 views.append(view)
+    views = [v for v in views if not is_customer_supplied(v["part_number"])]  # 客供料（-TAB 結尾）不列入低庫存
     views = with_moq(views)
     order = {"low": 0, "on_order": 1, "ok": 2, "disabled": 3}
     views.sort(key=lambda v: (not v["is_priority_supplier"], order[v["status"]], *_sort_key(v)))

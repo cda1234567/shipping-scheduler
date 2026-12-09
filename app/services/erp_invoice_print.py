@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import erp_purchase as ep
 from . import erp_stock, invoice_print_pdf
+from .customer_supplied import is_customer_supplied
 from .erp_invoice import CUSTOMER_FLAG, INVOICE_FLAG, SC_FLAG, InvoiceValidationError, get_invoice_target
 from .erp_stock import ErpError, ErpNotConfigured, ErpUnavailable
 
@@ -97,7 +98,7 @@ def normalize_bill_no(value: Any) -> str:
 
 
 def is_tab_item(item_no: Any) -> bool:
-    return ep._text(item_no).upper().endswith("-TAB")
+    return is_customer_supplied(item_no)
 
 
 def _s(value: Any) -> str:

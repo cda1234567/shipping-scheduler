@@ -907,6 +907,7 @@ def init_db():
     """建立所有表（若不存在）+ migration。"""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     with get_conn() as conn:
+        conn.execute("PRAGMA journal_mode=WAL")  # WAL 寫在資料庫檔，設一次即可（不必每條連線設）
         conn.executescript(_CREATE_SQL)
         _migrate_low_stock_columns(conn)
         po_cols = {r[1] for r in conn.execute("PRAGMA table_info(erp_purchase_orders)").fetchall()}
@@ -1004,9 +1005,8 @@ def init_db():
 
 @contextmanager
 def get_conn():
-    """取得 SQLite 連線（WAL mode, foreign keys ON）。"""
+    """取得 SQLite 連線（foreign keys ON；WAL 由 init_db 設定一次）。"""
     conn = sqlite3.connect(str(DB_PATH), timeout=10)
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.row_factory = sqlite3.Row
     try:
@@ -1017,6 +1017,16 @@ def get_conn():
         raise
     finally:
         conn.close()
+
+
+@contextmanager
+def _use_conn(conn: sqlite3.Connection | None = None):
+    """傳入 conn 就沿用（由呼叫端負責 commit / rollback），沒傳就自己開一條 get_conn()。"""
+    if conn is not None:
+        yield conn
+        return
+    with get_conn() as own_conn:
+        yield own_conn
 
 
 # ── Settings ──────────────────────────────────────────────────────────────────
@@ -1756,6 +1766,7 @@ def mark_inventory_history_absorbed(
     part_numbers: list[str],
     *,
     defective_record_ids: list[int] | None = None,
+    conn: sqlite3.Connection | None = None,
 ) -> dict[str, int]:
     """將已完成且落在盤點切點前的異動封存；未完成缺料不會被吸收。"""
     parts = list(dict.fromkeys(
@@ -1766,7 +1777,7 @@ def mark_inventory_history_absorbed(
     if not parts:
         return {"defective_records": 0, "supplements": 0}
     placeholders = ",".join("?" * len(parts))
-    with get_conn() as conn:
+    with _use_conn(conn) as conn:
         if defective_record_ids is None:
             defective = conn.execute(
                 f"UPDATE defective_records SET absorbed_by_alignment_id=? "
@@ -1897,11 +1908,12 @@ def create_st_reconcile_alignment(
     note: str,
     parts: list[dict],
     adjustments: list[dict],
+    conn: sqlite3.Connection | None = None,
 ) -> int:
     committed_at = _now()
     safe_parts = parts or []
     diff_count = sum(1 for row in safe_parts if abs(float(row.get("diff") or 0)) > 1e-6)
-    with get_conn() as conn:
+    with _use_conn(conn) as conn:
         cur = conn.execute(
             """
             INSERT INTO st_reconcile_alignments(
@@ -1985,7 +1997,13 @@ def _insert_st_inventory_audit_log(
     )
 
 
-def update_st_inventory_stock(stock_updates: dict[str, float], reason: str = "", actor: str = "system") -> int:
+def update_st_inventory_stock(
+    stock_updates: dict[str, float],
+    reason: str = "",
+    actor: str = "system",
+    *,
+    conn: sqlite3.Connection | None = None,
+) -> int:
     normalized = {
         str(part).strip().upper(): float(qty or 0)
         for part, qty in (stock_updates or {}).items()
@@ -1996,7 +2014,7 @@ def update_st_inventory_stock(stock_updates: dict[str, float], reason: str = "",
 
     updated = 0
     loaded_at = _now()
-    with get_conn() as conn:
+    with _use_conn(conn) as conn:
         for part, qty in normalized.items():
             existing = conn.execute(
                 "SELECT stock_qty, description FROM st_inventory_snapshot WHERE part_number=?",

@@ -307,6 +307,14 @@ class OnOrderTests(DbCase):
         self.assertEqual(rows[2]["next_expected_date"], "")
         self.assertEqual([a["part_number"] for a in ls.list_alerts()], ["B-1"])
 
+    def test_list_rows_excludes_customer_supplied_tab_suffix(self):
+        self.usage = {"A-1-TAB": (900.0, 5), "A-1-TAB-C": (900.0, 5)}
+        ls.run_suggestion()
+        self.set_stock("A-1-TAB", 1)
+        self.set_stock("A-1-TAB-C", 1)
+        self.assertEqual([r["part_number"] for r in ls.list_rows()], ["A-1-TAB-C"])
+        self.assertEqual([a["part_number"] for a in ls.list_alerts()], ["A-1-TAB-C"])
+
     def test_suggest_window_only_for_candidates_usage_uses_lookback(self):
         db.set_setting("low_stock_lookback_days", "")
         calls = []

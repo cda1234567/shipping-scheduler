@@ -26,6 +26,7 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from . import erp_stock
+from .customer_supplied import CUSTOMER_SUPPLIED_SUFFIX, is_customer_supplied
 from .erp_stock import ErpError, ErpNotConfigured, ErpUnavailable
 from .local_time import local_now
 
@@ -88,12 +89,12 @@ class PoValidationError(ErpError):
 
 
 # 客供料：只看料號 -TAB 結尾（不分大小寫），與正航料號類別無關。客供料向客戶要料，不可開採購單。
-CUSTOMER_SUPPLIED_SUFFIX = "-TAB"
+# CUSTOMER_SUPPLIED_SUFFIX 由 customer_supplied 匯入，ep.CUSTOMER_SUPPLIED_SUFFIX 照舊可用。
 
 
 def customer_supplied_reason(part_number: Any, class_id: Any = "") -> str:
     """客供料判斷：回傳 'suffix' / ''（不是客供料）。class_id 保留參數相容，已不參與判斷。"""
-    if str(part_number or "").strip().upper().endswith(CUSTOMER_SUPPLIED_SUFFIX):
+    if is_customer_supplied(part_number):
         return "suffix"
     return ""
 

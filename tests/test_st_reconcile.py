@@ -464,6 +464,27 @@ class StReconcileCommitTests(unittest.TestCase):
             self.assertEqual(db.get_st_inventory_stock()["PART-1"], st_before)
             self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM st_reconcile_alignments").fetchone()[0], 0)
 
+    def test_failure_in_absorb_step_rolls_back_stock_and_alignment(self):
+        self._insert_snapshot(10)
+        self.conn.commit()
+        real_absorb = db.mark_inventory_history_absorbed
+
+        def absorb_then_fail(*args, **kwargs):
+            real_absorb(*args, **kwargs)
+            raise RuntimeError("absorb failed")
+
+        with TemporaryDirectory() as tmp:
+            path = self._make_genlin_file(tmp, physical_qty=7, book_qty=10)
+            with patch.object(db, "mark_inventory_history_absorbed", absorb_then_fail):
+                with self.assertRaisesRegex(RuntimeError, "absorb failed"):
+                    commit_st_reconcile_stop_loss(path, "2026-06-29", source_filename="fail.xlsx")
+
+        self.assertEqual(db.get_st_inventory_stock()["PART-1"], 10)
+        for table in ("st_reconcile_alignments", "st_reconcile_alignment_parts", "st_reconcile_adjustments"):
+            self.assertEqual(self.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0, table)
+        audit_rows = db.get_st_inventory_audit_log("PART-1", limit=10)
+        self.assertFalse(any(row["reason"] == "st_reconcile_adjustment" for row in audit_rows))
+
 
 class StReconcileCutoffBatchTests(unittest.TestCase):
     def setUp(self):

@@ -13,6 +13,7 @@ from datetime import date
 
 from .. import database as db
 from . import erp_stock
+from .customer_supplied import is_customer_supplied
 
 SC_FLAG = 2
 
@@ -29,7 +30,7 @@ def _norm(value) -> str:
 
 
 def _is_tab(part) -> bool:
-    return _norm(part).endswith("-TAB")
+    return is_customer_supplied(part)
 
 
 def _like_escape(text: str) -> str:

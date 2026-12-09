@@ -31,12 +31,12 @@ from xml.sax.saxutils import escape
 
 from ..config import BASE_DIR
 from . import erp_stock
+from .customer_supplied import is_customer_supplied
 from .erp_stock import ErpError, ErpUnavailable
 from .local_time import local_now
 from .sea_freight import PACKING_SPEC_TEMPLATE, _extract_item_no, _find_spec, _load_packing_specs
 
 ERP_DATABASE = "CHIComp03"
-CUSTOMER_SUPPLIED_SUFFIX = "-TAB"
 MAX_KEYWORDS = 30
 
 TEMPLATE_DIR = BASE_DIR / "templates"
@@ -74,10 +74,6 @@ def _num(value: Any) -> float:
         return float(str(value).replace(",", "").strip())
     except (TypeError, ValueError):
         return 0.0
-
-
-def is_customer_supplied(item_no: Any) -> bool:
-    return _text(item_no).upper().endswith(CUSTOMER_SUPPLIED_SUFFIX)
 
 
 # ── 搜尋 ────────────────────────────────────────────────────────────────

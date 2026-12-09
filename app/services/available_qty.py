@@ -12,7 +12,7 @@
     不用批次碼欄的整包補料量。BOM 版另外算出來並列對照。
   * 015 已領：正航 prdProdRec Flag=331 → prdMKOrdMain.CustBill 去掉「-後綴」= 客戶 PO；
     只算 015 倉（comProdRec Flag=331 同 BillNO/RowNO/ProdID、WareID=015），全部年度。
-  * 轉換料兩邊都轉成最終料號再比；料號含 -TAB 的一律排除。
+  * 轉換料兩邊都轉成最終料號再比；料號 -TAB 結尾（客供料）的一律排除。
 - 待排程（status='pending'）的訂單不算在這裡（低庫存另用「已排程需求」判斷）。
 正航全程唯讀 SELECT。這個可用量只用在低庫存，缺料採購公式不變。
 """
@@ -21,6 +21,7 @@ from __future__ import annotations
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from . import part_conversion
+from .customer_supplied import is_customer_supplied
 from .bom_quantity import coerce_qty, get_component_effective_needed_qty
 
 SOURCE_DISPATCH = "dispatch_records"
@@ -34,8 +35,8 @@ def norm_part(part: Any) -> str:
 
 
 def is_tab(part: Any) -> bool:
-    """料號含 -TAB（不分大小寫，含 OC-10935B-TAB-C 這種）→ 客供料，低庫存一律排除。"""
-    return "-TAB" in norm_part(part)
+    """料號 -TAB 結尾（去空白、不分大小寫）→ 客供料，低庫存一律排除；OC-10935B-TAB-C 這種只含 -TAB 的不算。"""
+    return is_customer_supplied(part)
 
 
 def po_key(value: Any) -> str:

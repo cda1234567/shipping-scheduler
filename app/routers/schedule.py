@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, date
+from functools import wraps
 
 log = logging.getLogger(__name__)
 from dateutil.relativedelta import relativedelta
@@ -76,6 +77,7 @@ from ..models import (
     SupplementPartRequest, MoveCompletedFolderRequest, CreateOrderRequest, BatchRollbackRequest,
 )
 from ..services import batch_rollback
+from ..services.customer_supplied import is_customer_supplied
 from .. import database as db
 
 router = APIRouter()
@@ -83,6 +85,18 @@ router = APIRouter()
 _COMMIT_JOBS: dict[str, dict] = {}
 _COMMIT_JOBS_LOCK = threading.Lock()
 _COMMIT_JOB_LIMIT = 10
+
+# 端點改成同步 def 後由 threadpool 執行；原本 async（無 await）時同一程序內是依序執行，
+# 寫入類端點用這把鎖維持依序（避免同一筆訂單被兩個請求同時發料 / 退回）。
+_HANDLER_WRITE_LOCK = threading.RLock()
+
+
+def _serialized_handler(func):
+    @wraps(func)
+    def wrapped(*args, **kwargs):
+        with _HANDLER_WRITE_LOCK:
+            return func(*args, **kwargs)
+    return wrapped
 
 
 def _utc_now_iso() -> str:
@@ -827,15 +841,21 @@ async def upload_schedule(file: UploadFile = File(...)):
     if ext not in {".xlsx", ".xls", ".xlsm"}:
         raise HTTPException(400, "僅支援 xlsx / xls / xlsm")
 
+    content = await file.read()
+    return await run_in_threadpool(_import_schedule_upload, ext, file.filename, content)
+
+
+@_serialized_handler
+def _import_schedule_upload(ext: str, filename: str | None, content: bytes) -> dict:
     dest = SCHEDULE_DIR / f"schedule{ext}"
-    dest.write_bytes(await file.read())
+    dest.write_bytes(content)
 
     rows = parse_schedule(str(dest))
     row_dicts = [r.dict() for r in rows]
     diff = db.upsert_orders_from_schedule(row_dicts)
 
     db.set_setting("schedule_file_path", str(dest))
-    db.set_setting("schedule_filename", file.filename or dest.name)
+    db.set_setting("schedule_filename", filename or dest.name)
     db.set_setting("schedule_loaded_at", datetime.now().isoformat())
 
     summary_parts = [f"共 {len(rows)} 筆"]
@@ -847,12 +867,12 @@ async def upload_schedule(file: UploadFile = File(...)):
         summary_parts.append(f"已發料跳過 {diff['skipped']}")
     if diff["removed"]:
         summary_parts.append(f"移除 {diff['removed']}")
-    db.log_activity("schedule_upload", f"{file.filename}：{'、'.join(summary_parts)}")
+    db.log_activity("schedule_upload", f"{filename}：{'、'.join(summary_parts)}")
 
     return {
         "ok": True,
         "row_count": len(rows),
-        "filename": file.filename,
+        "filename": filename,
         "loaded_at": db.get_setting("schedule_loaded_at"),
         "diff": diff,
     }
@@ -861,7 +881,8 @@ async def upload_schedule(file: UploadFile = File(...)):
 # ── 清理重複 PO（pending 與已發料重複）────────────────────────────────────
 
 @router.post("/schedule/dedup")
-async def dedup_schedule():
+@_serialized_handler
+def dedup_schedule():
     """比對 pending/merged 與已發料訂單，移除 PO 重複的待處理項。"""
     result = db.remove_duplicate_pending_orders()
     if result["removed"]:
@@ -872,19 +893,20 @@ async def dedup_schedule():
 # ── Get orders by status ─────────────────────────────────────────────────────
 
 @router.get("/schedule/orders/archived")
-async def archived_orders():
+def archived_orders():
     return {"rows": db.list_archived_orders()}
 
 
 @router.post("/schedule/orders/{order_id}/unarchive")
-async def unarchive_order(order_id: int):
+@_serialized_handler
+def unarchive_order(order_id: int):
     if not db.unarchive_order(order_id):
         raise HTTPException(status_code=404, detail="找不到訂單")
     return {"ok": True}
 
 
 @router.get("/schedule/rows")
-async def get_schedule_rows():
+def get_schedule_rows():
     """回傳未完成的訂單（pending + merged）。"""
     orders = db.get_orders(["pending", "merged"])
     dispatched_count = len(db.get_orders(["dispatched", "completed"]))
@@ -904,7 +926,7 @@ async def get_schedule_rows():
 
 
 @router.get("/schedule/completed")
-async def get_completed_rows():
+def get_completed_rows():
     """回傳已發料/已完成的訂單 + 資料夾清單。"""
     orders = db.get_orders(["dispatched", "completed"])
     folders = db.get_dispatch_folders()
@@ -918,7 +940,8 @@ async def get_completed_rows():
 
 
 @router.post("/schedule/orders/move-folder")
-async def move_orders_to_folder(req: dict):
+@_serialized_handler
+def move_orders_to_folder(req: dict):
     order_ids = req.get("order_ids", [])
     folder = req.get("folder", "")
     if not order_ids:
@@ -929,7 +952,8 @@ async def move_orders_to_folder(req: dict):
 
 
 @router.post("/schedule/completed/folders/move")
-async def move_completed_folder(req: MoveCompletedFolderRequest):
+@_serialized_handler
+def move_completed_folder(req: MoveCompletedFolderRequest):
     folder = _normalize_folder_path(req.folder)
     new_parent = _normalize_folder_path(req.new_parent)
     if not folder:
@@ -959,7 +983,8 @@ async def move_completed_folder(req: MoveCompletedFolderRequest):
 
 
 @router.delete("/schedule/folders/{folder_name}")
-async def delete_folder(folder_name: str):
+@_serialized_handler
+def delete_folder(folder_name: str):
     """刪除資料夾（訂單移回未歸檔）。"""
     db.move_orders_to_folder_by_name(folder_name)
     db.log_activity("delete_folder", f"刪除資料夾「{folder_name}」")
@@ -967,7 +992,7 @@ async def delete_folder(folder_name: str):
 
 
 @router.get("/schedule/cancelled")
-async def get_cancelled_rows():
+def get_cancelled_rows():
     orders = db.get_orders(["cancelled"])
     return {"rows": orders}
 
@@ -975,7 +1000,7 @@ async def get_cancelled_rows():
 # ── Calculate shortage ────────────────────────────────────────────────────────
 
 @router.get("/schedule/calculate")
-async def calculate_shortage():
+def calculate_shortage():
     """用快照庫存 + 已發料隔離 + running balance 計算缺料。"""
     main_path = db.get_setting("main_file_path")
     if not main_path or not Path(main_path).exists():
@@ -1017,7 +1042,7 @@ def _without_customer_supplied(result: dict) -> dict:
         return result
     shortages = [
         s for s in result.get("shortages") or []
-        if not str(s.get("part_number") or "").strip().upper().endswith("-TAB")
+        if not is_customer_supplied(s.get("part_number"))
     ]
     return {**result, "shortages": shortages, "status": "shortage" if shortages else "ok"}
 
@@ -1047,7 +1072,8 @@ def batch_merge(req: BatchMergeRequest):
 
 
 @router.post("/schedule/auto-merge")
-async def auto_merge():
+@_serialized_handler
+def auto_merge():
     """自動 merge：交期 ≤ 下下個月底的 pending 訂單。"""
     today = date.today()
     cutoff = (today + relativedelta(months=2)).replace(day=1) + relativedelta(months=1) - relativedelta(days=1)
@@ -1065,7 +1091,8 @@ async def auto_merge():
 
 
 @router.patch("/schedule/orders/{order_id}/delivery")
-async def update_delivery(order_id: int, req: UpdateDeliveryRequest):
+@_serialized_handler
+def update_delivery(order_id: int, req: UpdateDeliveryRequest):
     """改交期。已發料的訂單會跳警報。"""
     order = db.get_order(order_id)
     if not order:
@@ -1088,7 +1115,8 @@ async def update_delivery(order_id: int, req: UpdateDeliveryRequest):
 
 
 @router.post("/schedule/orders/{order_id}/cancel")
-async def cancel_order(order_id: int):
+@_serialized_handler
+def cancel_order(order_id: int):
     """取消訂單。已發料的會跳警報。"""
     order = db.get_order(order_id)
     if not order:
@@ -1109,7 +1137,8 @@ async def cancel_order(order_id: int):
 
 
 @router.post("/schedule/orders/{order_id}/restore")
-async def restore_order(order_id: int):
+@_serialized_handler
+def restore_order(order_id: int):
     """恢復已取消的訂單。"""
     order = db.get_order(order_id)
     if not order:
@@ -1124,7 +1153,8 @@ async def restore_order(order_id: int):
 # ── Dispatch (complete + merge) ───────────────────────────────────────────────
 
 @router.post("/schedule/orders/{order_id}/dispatch")
-async def dispatch_order(order_id: int, req: DecisionRequest):
+@_serialized_handler
+def dispatch_order(order_id: int, req: DecisionRequest):
     """
     標記訂單為已發料，每份 BOM 分別 merge 到主檔。
     """
@@ -1143,7 +1173,8 @@ async def dispatch_order(order_id: int, req: DecisionRequest):
 
 
 @router.post("/schedule/main-write-preview")
-async def preview_main_write(req: BatchDispatchRequest):
+@_serialized_handler
+def preview_main_write(req: BatchDispatchRequest):
     normalized_order_ids = _normalize_order_ids(req.order_ids)
     if not normalized_order_ids:
         raise HTTPException(400, "請先選擇要預覽寫入主檔的訂單")
@@ -1320,7 +1351,8 @@ def batch_dispatch(req: BatchDispatchRequest):
 
 
 @router.put("/schedule/shortage-settings")
-async def update_schedule_shortage_settings(req: BatchDispatchRequest):
+@_serialized_handler
+def update_schedule_shortage_settings(req: BatchDispatchRequest):
     normalized_order_ids = _normalize_order_ids(req.order_ids)
     if not normalized_order_ids:
         raise HTTPException(400, "請先選擇要更新的訂單")
@@ -1371,12 +1403,13 @@ async def update_schedule_shortage_settings(req: BatchDispatchRequest):
 
 
 @router.get("/schedule/drafts")
-async def get_schedule_drafts():
+def get_schedule_drafts():
     return {"drafts": get_schedule_draft_map()}
 
 
 @router.put("/schedule/drafts")
-async def update_selected_schedule_drafts(req: BatchDispatchRequest):
+@_serialized_handler
+def update_selected_schedule_drafts(req: BatchDispatchRequest):
     normalized_order_ids, refreshed, drafts = _apply_batch_draft_updates(req)
     db.log_activity("merge_draft_batch_update", f"批次更新副檔 {len(normalized_order_ids)} 筆")
     return {
@@ -1639,7 +1672,7 @@ def get_commit_job(job_id: str):
 
 
 @router.get("/schedule/drafts/{draft_id}")
-async def get_schedule_draft_detail(draft_id: int):
+def get_schedule_draft_detail(draft_id: int):
     detail = get_draft_detail(draft_id)
     return {"ok": True, **detail}
 
@@ -1663,7 +1696,8 @@ async def download_schedule_draft(draft_id: int, request: Request, file_id: int 
 
 
 @router.put("/schedule/drafts/{draft_id}")
-async def update_schedule_draft(draft_id: int, req: DecisionRequest):
+@_serialized_handler
+def update_schedule_draft(draft_id: int, req: DecisionRequest):
     draft = db.get_merge_draft(draft_id)
     if not draft or draft.get("status") != "active":
         raise HTTPException(404, "找不到副檔草稿")
@@ -1686,7 +1720,8 @@ async def update_schedule_draft(draft_id: int, req: DecisionRequest):
 
 
 @router.delete("/schedule/drafts/{draft_id}")
-async def delete_schedule_draft(draft_id: int):
+@_serialized_handler
+def delete_schedule_draft(draft_id: int):
     detail = get_draft_detail(draft_id)
     delete_merge_draft_and_refresh(draft_id)
     order = detail.get("order") or {}
@@ -1743,11 +1778,11 @@ def _precise_order_summary(order: dict, session: dict) -> list[dict]:
 
 
 @router.get("/schedule/orders/{order_id}/rollback-preview")
-async def rollback_order_preview(order_id: int, force: bool = False):
+def rollback_order_preview(order_id: int, force: bool = False):
     precise_reason = ""
     if not force:
         order, session = _get_rollbackable_session(order_id)
-        evaluation = await run_in_threadpool(evaluate_precise_rollback, session)
+        evaluation = evaluate_precise_rollback(session)
         if evaluation.get("ok"):
             return {
                 "ok": True,
@@ -1879,14 +1914,14 @@ async def rollback_batch_execute(req: BatchRollbackRequest):
 
 
 @router.get("/schedule/rollback-batch/status/latest")
-async def rollback_batch_status_latest():
+def rollback_batch_status_latest():
     """最近一批「退回選取的單」的狀態（執行中或最後完成的）；沒有就回 status=none。"""
     job = batch_rollback.get_latest_job()
     return job or {"status": "none"}
 
 
 @router.get("/schedule/rollback-batch/status/{job_id}")
-async def rollback_batch_status(job_id: str):
+def rollback_batch_status(job_id: str):
     job = batch_rollback.get_job(job_id)
     if not job:
         raise HTTPException(404, "找不到這批退回的執行紀錄（伺服器可能已重新啟動），請重新整理確認結果")
@@ -1894,7 +1929,8 @@ async def rollback_batch_status(job_id: str):
 
 
 @router.post("/schedule/orders/{order_id}/rollback")
-async def rollback_order(order_id: int, force: bool = False, mode: str = "auto"):
+@_serialized_handler
+def rollback_order(order_id: int, force: bool = False, mode: str = "auto"):
     mode = str(mode or "auto").strip().lower()
     if mode not in ("auto", "precise", "full"):
         raise HTTPException(400, "mode 只能是 auto / precise / full")
@@ -1902,7 +1938,7 @@ async def rollback_order(order_id: int, force: bool = False, mode: str = "auto")
     if not force and mode in ("auto", "precise"):
         order, session = _get_rollbackable_session(order_id)
         try:
-            result = await run_in_threadpool(_precise_rollback_dispatch_session, session, backup_dir=str(BACKUP_DIR))
+            result = _precise_rollback_dispatch_session(session, backup_dir=str(BACKUP_DIR))
         except PreciseRollbackUnavailable as exc:
             if mode == "precise":
                 raise HTTPException(409, f"無法精準反悔：{exc.reason}。請重新整理後再試。") from exc
@@ -1963,13 +1999,15 @@ async def rollback_order(order_id: int, force: bool = False, mode: str = "auto")
 # ── Reorder / Sort ────────────────────────────────────────────────────────────
 
 @router.post("/schedule/reorder")
-async def save_order_sort(req: ReorderRequest):
+@_serialized_handler
+def save_order_sort(req: ReorderRequest):
     db.update_orders_sort(req.order_ids)
     return {"ok": True}
 
 
 @router.post("/schedule/auto-sort")
-async def auto_sort():
+@_serialized_handler
+def auto_sort():
     orders = db.get_orders(["pending", "merged"])
     sorted_orders = sorted(orders, key=lambda o: (o.get("delivery_date") or o.get("ship_date") or "9999-99-99", o["id"]))
     db.update_orders_sort([o["id"] for o in sorted_orders])
@@ -1979,7 +2017,8 @@ async def auto_sort():
 # ── Code ──────────────────────────────────────────────────────────────────────
 
 @router.patch("/schedule/orders/{order_id}/code")
-async def update_order_code(order_id: int, req: RowCodeRequest):
+@_serialized_handler
+def update_order_code(order_id: int, req: RowCodeRequest):
     order = db.get_order(order_id)
     if not order:
         raise HTTPException(404, "找不到此訂單")
@@ -2001,7 +2040,8 @@ def update_completed_order_code(order_id: int, req: CompletedCodeRequest):
 
 
 @router.patch("/schedule/orders/{order_id}/model")
-async def update_order_model(order_id: int, req: UpdateModelRequest):
+@_serialized_handler
+def update_order_model(order_id: int, req: UpdateModelRequest):
     order = db.get_order(order_id)
     if not order:
         raise HTTPException(404, "找不到此訂單")
@@ -2016,14 +2056,15 @@ async def update_order_model(order_id: int, req: UpdateModelRequest):
 # ── Decisions ─────────────────────────────────────────────────────────────────
 
 @router.post("/schedule/orders/{order_id}/decisions")
-async def save_decisions(order_id: int, req: DecisionRequest):
+@_serialized_handler
+def save_decisions(order_id: int, req: DecisionRequest):
     for part, decision in req.decisions.items():
         db.save_decision(order_id, part, decision)
     return {"ok": True}
 
 
 @router.get("/schedule/decisions")
-async def get_all_decisions_api():
+def get_all_decisions_api():
     return {"decisions": db.get_all_decisions()}
 
 

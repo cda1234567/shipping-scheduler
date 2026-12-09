@@ -144,10 +144,11 @@ class AvailableFormulaTests(unittest.TestCase):
         self.assertEqual({x["po"]: x["bom_need"] for x in un["detail"]}, {"P1": 210, "P2": 210})
 
     def test_tab_parts_excluded(self):
-        for p in ("OC-10935B-TAB-C", "ab-tab", "X-Tab"):
+        for p in ("OC-10935B-TAB", "ab-tab", "X-Tab"):
             self.assertTrue(aq.is_tab(p), p)
         self.assertFalse(aq.is_tab("OC-10935B"))
-        un = aq.unissued_by_part([demand(1, "1-1", "P", {"OC-10935B-TAB-C": 5.0, "EC-1": 1.0})], {})
+        self.assertFalse(aq.is_tab("OC-10935B-TAB-C"))  # 只含 -TAB、不是結尾 → 不是客供料
+        un = aq.unissued_by_part([demand(1, "1-1", "P", {"OC-10935B-TAB": 5.0, "EC-1": 1.0})], {})
         self.assertEqual(set(un), {"EC-1"})
 
 
@@ -306,9 +307,9 @@ class ClassifyTests(PlanBase):
         self.assertIn("可撐 50.0 天 < 交期 60 天", r["reasons"][0])
 
     def test_tab_not_main_and_unused_excluded(self):
-        self.main = {"OC-10935B-TAB-C", "AB-TAB", "UNUSED-1", "IN-1"}
+        self.main = {"OC-10935B-TAB", "AB-TAB", "UNUSED-1", "IN-1"}
         self.load({
-            "OC-10935B-TAB-C": snap(available=0), "AB-TAB": snap(available=0),
+            "OC-10935B-TAB": snap(available=0), "AB-TAB": snap(available=0),
             "NOT-MAIN": snap(available=0),
             "UNUSED-1": snap(available=0, usage_st_1y=0, usage_015_1y=0, daily=0),
             "IN-1": snap(available=0),
@@ -365,7 +366,7 @@ class ClassifyTests(PlanBase):
         with self.assertRaises(lp.LeadSettingError):
             lp.save_part_setting("M-1", supplier_override="P9999", actor="t")
         with self.assertRaises(lp.LeadSettingError):
-            lp.save_part_setting("OC-10935B-TAB-C", lead_days=10, actor="t")
+            lp.save_part_setting("OC-10935B-TAB", lead_days=10, actor="t")
 
     def test_anytime_part_skips_check_but_still_main_when_short(self):
         self.load({"N-1": snap(available=1000, daily=1.0), "N-2": snap(available=-5, daily=1.0)})
@@ -476,7 +477,7 @@ class RefreshTests(PlanBase):
         def erp_session():
             yield type("C", (), {"cursor": lambda s: FakePlanCursor(self.erp)})()
 
-        self.main = {"OC-10888B", "EC-NEW", "OC-10935B-TAB-C"}
+        self.main = {"OC-10888B", "EC-NEW", "OC-10935B-TAB"}
         patches = [
             patch.object(low_stock, "_erp_session", erp_session),
             patch.object(low_stock, "_fetch_on_order", lambda erp, parts, today, cfg: {"EC-NEW": (1000.0, "2026-12-01")}),
@@ -507,7 +508,7 @@ class RefreshTests(PlanBase):
         self.assertTrue(res["ok"], res)
         self.assertEqual(res["parts"], 2)  # -TAB 不進快照
         snapshot = db.get_low_stock_plan_snapshot()
-        self.assertNotIn("OC-10935B-TAB-C", snapshot)
+        self.assertNotIn("OC-10935B-TAB", snapshot)
         oc = snapshot["OC-10888B"]
         self.assertEqual((oc["st"], oc["wh001"], oc["pending"], oc["free_st"], oc["gl015"], oc["unissued"]),
                          (800, 800, 800, 0, 238, 500))
@@ -546,7 +547,7 @@ class RefreshTests(PlanBase):
             main_path = Path(tmp) / "main.xlsx"
             main_path.write_bytes(b"x")
             db.set_setting("main_file_path", str(main_path))
-            stock = {"OC-10888B": 538.0, "EC-NEW": 10.0, "OC-10935B-TAB-C": 5.0}
+            stock = {"OC-10888B": 538.0, "EC-NEW": 10.0, "OC-10935B-TAB": 5.0}
             with patch.object(tool.main_reader, "read_stock", lambda path: stock):
                 report = tool.build(TODAY)
                 json_path, csv_path = tool.write(report, Path(tmp) / "out")
@@ -664,7 +665,7 @@ class ManualPartTests(PlanBase):
         self.assertEqual(self.client.post("/api/low-stock/items/remove", json={"part_number": "EC-MANUAL"}).status_code, 404)
 
     def test_tab_rejected_and_no_threshold_field(self):
-        for part in ("OC-10935B-TAB-C", "ab-tab"):
+        for part in ("OC-10935B-TAB", "ab-tab"):
             r = self.client.post("/api/low-stock/items", json={"part_number": part})
             self.assertEqual(r.status_code, 400, part)
             self.assertIn("-TAB", r.json()["detail"])
@@ -822,7 +823,7 @@ class PoSuggestTests(PlanBase):
         r = self.client.get("/api/low-stock/po-suggest", params={"part": "P-1"})
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.json()["item"]["suggested_qty"], 1500)
-        self.assertEqual(self.client.get("/api/low-stock/po-suggest", params={"part": "OC-10935B-TAB-C"}).status_code, 400)
+        self.assertEqual(self.client.get("/api/low-stock/po-suggest", params={"part": "OC-10935B-TAB"}).status_code, 400)
         self.assertEqual(self.client.get("/api/low-stock/po-suggest", params={"part": "ZZ-9"}).status_code, 404)
 
     def test_po_page_need_uses_new_shortage(self):
