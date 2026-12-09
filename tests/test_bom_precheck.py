@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import os
+import tempfile
 import unittest
+from contextlib import ExitStack
+from pathlib import Path
 from unittest.mock import patch
 
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+import app.database as database
 import app.routers.schedule as schedule_router
 from main import app
 
@@ -76,6 +80,75 @@ class BomPrecheckTests(unittest.TestCase):
             with self.assertRaises(HTTPException):
                 schedule_router._run_update_and_commit_drafts_job("job", {"order_ids": [1, 2]})
         apply.assert_not_called()
+
+    def test_batch_merge_blocks_whole_batch_when_any_missing(self):
+        # R-H4：批次 Merge 只要有一筆缺 BOM，整批不改狀態、不建副檔
+        with patch.object(schedule_router.db, "batch_merge_orders") as merge, \
+                patch.object(schedule_router.db, "replace_order_decisions") as clear_dec, \
+                patch.object(schedule_router.db, "replace_order_supplements") as clear_sup, \
+                patch.object(schedule_router, "rebuild_merge_drafts") as rebuild, \
+                patch.object(schedule_router.db, "log_activity") as log_activity, \
+                patch.object(schedule_router.db, "create_alert") as alert:
+            r = self.client.post("/api/schedule/batch-merge", json={"order_ids": [1, 2, 3], "reset_stored": True})
+        self.assertEqual(r.status_code, 400)
+        detail = r.json()["detail"]
+        for needle in ("2 筆", "PO-B（機種 NOBOM）", "C1（機種 EMPTY）", "全部沒有執行 Merge"):
+            self.assertIn(needle, detail)
+        self.assertNotIn("PO-A", detail)
+        merge.assert_not_called()
+        clear_dec.assert_not_called()
+        clear_sup.assert_not_called()
+        rebuild.assert_not_called()
+        log_activity.assert_not_called()
+        alert.assert_not_called()
+
+    def test_batch_merge_all_have_bom_still_works(self):
+        with patch.object(schedule_router.db, "batch_merge_orders") as merge, \
+                patch.object(schedule_router, "rebuild_merge_drafts", return_value=[{"id": 7}]) as rebuild, \
+                patch.object(schedule_router.db, "log_activity"), \
+                patch.object(schedule_router.db, "create_alert"):
+            r = self.client.post("/api/schedule/batch-merge", json={"order_ids": [1]})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json(), {"ok": True, "count": 1, "draft_count": 1})
+        merge.assert_called_once_with([1])
+        rebuild.assert_called_once_with([1])
+
+
+class BatchMergeRealDbTests(unittest.TestCase):
+    """R-H4 用真的 SQLite 驗證：缺 BOM 時沒有任何訂單改狀態、沒有建立 merge_drafts。"""
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("PYTEST_CURRENT_TEST", "1")
+        cls.client = TestClient(app)
+
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(patch.object(database, "DB_PATH", tmp_dir / "test.db"))
+        stack.enter_context(patch.object(database, "DATA_DIR", tmp_dir))
+        database.init_db()
+
+    def _add_order(self, po: str, model: str) -> int:
+        with database.get_conn() as conn:
+            return conn.execute(
+                "INSERT INTO orders(po_number, model, order_qty, status, delivery_date) VALUES(?, ?, 10, 'pending', '2026-12-31')",
+                (po, model),
+            ).lastrowid
+
+    def test_missing_bom_order_blocks_batch_and_writes_nothing(self):
+        ids = [self._add_order(f"PO-{i}", model) for i, model in enumerate(["MODEL-OK", "TDA5-ZIF", "MODEL-OK"])]
+        with patch.object(schedule_router.db, "get_bom_files_by_models",
+                             lambda models: [{"id": "bom-ok"}] if models[0] == "MODEL-OK" else []), \
+                patch.object(schedule_router.db, "get_bom_components",
+                             lambda fid: [{"part_number": "P1"}] if fid == "bom-ok" else []):
+            r = self.client.post("/api/schedule/batch-merge", json={"order_ids": ids})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("PO-1（機種 TDA5-ZIF）", r.json()["detail"])
+        self.assertEqual([database.get_order(i)["status"] for i in ids], ["pending"] * 3)
+        with database.get_conn() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM merge_drafts").fetchone()[0], 0)
 
 
 if __name__ == "__main__":

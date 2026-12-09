@@ -6440,16 +6440,15 @@ async function runBatchMergeWorkflow() {
     const result = resultMap.get(row.id);
     return !result || result.status === "no_bom";
   });
-  const missingBomIds = new Set(missingBomTargets.map(row => row.id));
-  const mergeableTargets = targets.filter(row => !missingBomIds.has(row.id));
-
-  if (missingBomTargets.length && !mergeableTargets.length) {
-    showToast(`以下訂單尚未上傳 BOM，這次不會建立副檔：${summarizeOrderAlertLabels(missingBomTargets)}`, {
+  // R-H4：任何一筆沒有 BOM 就整批不執行，一次列出全部缺 BOM 的訂單
+  if (missingBomTargets.length) {
+    showToast(`有 ${missingBomTargets.length} 筆訂單尚未上傳 BOM，這批全部沒有執行 Merge：${summarizeOrderAlertLabels(missingBomTargets, missingBomTargets.length)}。請先上傳 BOM，或取消勾選這些訂單後再試。`, {
       sticky: true,
       tone: "error",
     });
     return;
   }
+  const mergeableTargets = targets;
   if (resetStored) {
     const storedCount = countStoredDraftInputsForTargets(mergeableTargets);
     if (storedCount > 0 && !confirm(`重算會清掉你手填的 ${storedCount} 筆補料，確定？`)) {
@@ -6495,19 +6494,12 @@ async function runBatchMergeWorkflow() {
     // overlay 已關閉，背景刷新資料
     await refreshScheduleOnly();
 
-    if (missingBomTargets.length) {
-      showToast(`已建立 ${result.draft_count || 0} 份副檔；以下訂單尚未上傳 BOM，這次已跳過：${summarizeOrderAlertLabels(missingBomTargets)}`, {
-        sticky: true,
-        tone: "error",
-      });
-    } else {
-      showToast(
-        commitAfterModal
-          ? `已建立 ${result.draft_count || 0} 份副檔，確認補料後會強制寫入主檔`
-          : `已建立 ${result.draft_count || 0} 份副檔，請先確認補料`,
-        { tone: "success" },
-      );
-    }
+    showToast(
+      commitAfterModal
+        ? `已建立 ${result.draft_count || 0} 份副檔，確認補料後會強制寫入主檔`
+        : `已建立 ${result.draft_count || 0} 份副檔，請先確認補料`,
+      { tone: "success" },
+    );
     try {
       _modalCommitAfterSave = commitAfterModal;
       _modalResetStored = resetStored;

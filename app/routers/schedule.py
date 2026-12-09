@@ -1029,6 +1029,8 @@ def batch_merge(req: BatchMergeRequest):
     """批次將 pending 訂單改為 merged。"""
     if not req.order_ids:
         raise HTTPException(400, "請選擇要 merge 的訂單")
+    # R-H4：任何一筆沒有 BOM 就整批不執行（寫入任何東西之前先擋）
+    _require_bom_for_all_orders(req.order_ids, _MISSING_BOM_MERGE_NOTE)
     t0 = time.monotonic()
     db.batch_merge_orders(req.order_ids)
     if req.reset_stored:
@@ -1261,23 +1263,27 @@ def _orders_missing_bom(order_ids: list[int]) -> list[dict]:
     return missing
 
 
-def _format_missing_bom_message(missing: list[dict]) -> str:
+_MISSING_BOM_DEDUCT_NOTE = "這批全部沒有扣帳（主檔未寫入任何一筆）"
+_MISSING_BOM_MERGE_NOTE = "這批全部沒有執行 Merge（沒有任何一筆訂單改狀態，也沒有建立副檔或寫入主檔）"
+
+
+def _format_missing_bom_message(missing: list[dict], result_note: str = _MISSING_BOM_DEDUCT_NOTE) -> str:
     labels = []
     for item in missing:
         name = item.get("po_number") or item.get("code") or f"#{item.get('order_id')}"
         labels.append(f"{name}（機種 {item.get('model') or '未填'}）")
     return (
-        f"有 {len(missing)} 筆訂單沒有網站 BOM，這批全部沒有扣帳（主檔未寫入任何一筆）："
+        f"有 {len(missing)} 筆訂單沒有網站 BOM，{result_note}："
         + "、".join(labels)
         + "。請先上傳 BOM，或取消勾選這些訂單後再試。"
     )
 
 
-def _require_bom_for_all_orders(order_ids: list[int]) -> None:
-    """全有或全無：任何一筆缺 BOM 就整批不扣帳，並列出缺 BOM 的訂單 / 機種。"""
+def _require_bom_for_all_orders(order_ids: list[int], result_note: str = _MISSING_BOM_DEDUCT_NOTE) -> None:
+    """全有或全無：任何一筆缺 BOM 就整批不執行，並列出缺 BOM 的訂單 / 機種。"""
     missing = _orders_missing_bom(order_ids)
     if missing:
-        raise HTTPException(400, _format_missing_bom_message(missing))
+        raise HTTPException(400, _format_missing_bom_message(missing, result_note))
 
 
 @router.post("/schedule/batch-dispatch")
