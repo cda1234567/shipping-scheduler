@@ -1,4 +1,4 @@
-# 交接文件 — 出貨排程系統（2026-07-13，由 Claude 交接給 Codex）
+# 交接文件 — 出貨排程系統（2026-07-13 初版，2026-12-09 更新）
 
 > 讀者：接手的 AI agent 與 Andy。搭配 `AGENTS.md`（程式結構）與 `.omc/plans/`、`.omc/research/`（設計與診斷報告）服用。
 
@@ -6,16 +6,16 @@
 
 ## 0. 一句話現狀
 
-工作目錄版本 **v2026.07.13.8**，算料手填值保留與寫主檔前置加速已完成，**尚未部署**。有一件**待 Andy 操作的資料修復**（見 §2 第 1 條），和一排已排序的待辦（§4）。
+線上版本 **v2026.12.09.7**；工作目錄 **v2026.12.09.8**（只更新文件）。§2 是 7/13 當時的資料狀態，之後未重新盤點，接手時以實際資料為準。v07.13.8 之後的變化見 §3、待辦見 §4。
 
 ## 1. 開發循環 SOP（每一版都照這個走，血淚換來的）
 
-1. **改完先跑全套測試**：`C:/Users/Andy-STNB/AppData/Local/Programs/Python/Python313/python.exe -m unittest discover -s tests`
-   —— 一定用這個絕對路徑；這台機器的 `python` 會隨機解析到 uv/hermes venv（缺 openpyxl）。
+1. **改完先跑全套測試**：`PYTHONUTF8=1 .omc/verify-venv/Scripts/python.exe -m pytest`
+   —— 一定用這個 venv；全域 Python313 的 user site 有 pydantic 2 會壞，`python` 也可能解析到別的 venv（缺 openpyxl）。
 2. **前端改動**加跑 `node --check static/modules/schedule.js`。
 3. **commit 前掃漏檔**：`git status` 檢查有沒有新增的 .py/.js 還在 untracked——曾因漏 commit `app/constants.py` 造成 production 當機十分鐘。
 4. **每個使用者可見的改動要 bump 版本**：`app/version_info.py` 的 APP_VERSION（格式 `v年.月.日.流水號`）＋白話 changelog（Andy 會看「紀錄」分頁）。
-5. **出貨＝push main**：GitHub Actions 建映像（約 90 秒）→ 本機 watchtower 每 5 分鐘拉新版。驗證：`curl http://127.0.0.1:8765/api/health` 看 version。**CI 的 Checks workflow 紅燈＝停手查明**，publish 成功不代表測試過。
+5. **出貨＝push main**：GitHub Actions 建 ghcr 映像（約 90 秒）→ HV-MAIL 上的 watchtower 拉新版。docker-compose 預設 `WATCHTOWER_POLL_INTERVAL` 是 60 秒，但線上實際每 5 分鐘輪詢一次（2026-12-09 log 觀察到），push 後最多等約 5 分鐘。驗證：`curl http://127.0.0.1:8765/api/health` 看 version。**CI 的 Checks workflow 紅燈＝停手查明**，publish 成功不代表測試過。
 6. **獨立審查**：非瑣碎改動出貨前，找另一個 fresh agent 審 diff（寫的人不審自己的）。高風險寫入（主檔/庫存）開嚴格清單：冪等、空值、正負號、邊界時間戳。
 7. **部署後驗證**：至少 health＋針對改動的實測（API 探針或 Playwright 腳本，`tools/verify_*.mjs` 有現成模式）。改動涉及計算時，拿真實資料驗一個具體數字。
 8. **動資料前先備份**：整包 `docker cp dispatch-scheduler-localserver:/app/data <目的地>`（約 500MB）；快速 DB 快照 `POST /api/system/db-backups/run`（需編輯登入）。
@@ -35,9 +35,32 @@
 - v07.13.x：未盤點覆蓋清單（自備料盲區）、退回警告日期彙總、批次 Merge 進度顯示、訂單卡列回共用缺料、主檔預覽重算修正（空白表頭前結存）、**calc-preview 事件迴圈解凍＋快取**（全站卡死元兇）、核對層同單同料誤報修正、重算補料自動帶建議值
 - v07.13.8：算料工作區手動補料／缺料狀態改由前端依訂單與料號保留；改 MOQ 不再重建並重開整個工作區；calc-preview 與寫主檔前置重算不再產生整批 BOM Excel
 
+### v07.13.8 之後（7 月中～12/09，摘要；細節看 changelog / `git log --oneline`）
+
+- 7～11 月：大量正航 ERP 整合——開採購單、缺料採購、一次收料、調撥、開 Invoice（含列印 PDF）、出貨單、低庫存、MOQ（見 §6 子節）。
+- v12.09.1：新增單據只要打 PO / 機種 / 數量 / 交期，PCB 自動帶入。
+- v12.09.2 → v12.09.4：補料明細排除 -TAB 後被老闆撤回（補料明細照舊列 -TAB）。
+- v12.09.3：批次 Merge 任何一筆沒 BOM 就整批不執行（R-H4）。
+- v12.09.5：「退回選取的單」改背景 job＋進度輪詢（修 524）。端點：`POST /api/schedule/rollback-batch/plan`、`POST .../rollback-batch/execute`（回 job_id）、`GET .../rollback-batch/status/latest`、`GET .../rollback-batch/status/{job_id}`；同時只能跑一批。
+- v12.09.6：客供料判斷統一到 `app/services/customer_supplied.py`；低庫存清單排除 -TAB；`schedule.py` 同步端點改 plain `def`（進 threadpool），寫入類端點加 `_serialized_handler`（RLock 依序執行）；`PRAGMA journal_mode=WAL` 移到 `init_db()` 設一次；`st_reconcile` 停損三步（更新 ST、建對齊紀錄、封存異動）改單一交易。
+- v12.09.7：儲存 / 下載副檔改背景 job（修 524）；資料庫備份失敗頁首紅字警示；Luckysheet 2.1.13 與 SortableJS 1.15.2 改用本機 `static/vendor/`（不再連 jsdelivr）。
+- v12.09.8：只更新 AGENTS.md / HANDOVER.md。
+
+### 新共用模組
+
+- `app/services/customer_supplied.py`：`is_customer_supplied(part)` = 料號 strip + upper 後以 `-TAB` **結尾**才是客供料；`OC-10935B-TAB-C` 這種只是含 -TAB 的**不算**。新程式一律用它，不要自己寫字串判斷。
+- `app/services/draft_jobs.py`（後端副檔 job）＋ `static/modules/draft_jobs.js`（前端輪詢、完成自動下載）。
+- `static/vendor/`：本機 luckysheet 2.1.13、sortablejs 1.15.2。`.gitignore` 有 `!static/vendor/**/dist/` 例外，否則 dist 會被忽略、部署後頁面壞掉。
+
+### -TAB（客供料）範圍
+
+- **排除**：低庫存清單（含舊版 watchlist / alerts）、缺料清單、缺料採購清單。
+- **照舊列出**：右側「補料明細」（含其中客供料缺料區段）、一鍵調撥（002 → 015）、發料。
+- 已知且刻意不改：`bom_parser` 建 `BomComponent` 時 `is_customer_supplied` 一律 `False`；目前只有 `overrun_deduction` 讀這個欄位。
+
 ## 4. 排隊中的工作（依優先序）
 
-1. **儲存副檔／下載副檔改背景 job**（現為同步重活，Cloudflare 100 秒會 524；比照 update-and-commit-drafts 的 job 模式，`app/routers/schedule.py` 有完整範本）
+1. ~~儲存副檔／下載副檔改背景 job~~ **已完成（v2026.12.09.7）**。端點（皆在 `/api/schedule`）：`POST /drafts/{draft_id}/save-job`、`POST /drafts/save-job`；`GET /draft-download-job/draft/{draft_id}`、`/draft-download-job/selected`、`/draft-download-job/completed`；查進度 `GET /draft-jobs/latest`、`/draft-jobs/{job_id}`，取檔 `GET /draft-jobs/{job_id}/file`。同一份副檔產生中再按會接同一個 job；job 存記憶體，容器重啟即消失。
 2. **決策儲存改批次端點**（現在前端點一次缺料決策＝對 `/orders/{id}/decisions` 連發 N 個請求，SQLite database-is-locked；收成一個批次 POST）
 3. **停損撤銷按鈕**（st_reconcile_adjustments 有完整 adjust_qty 留痕，倒扣回去＋alignment 標記 reverted＋anchor 查詢排除 reverted）
 4. **幽靈批次 UI 刪除選項**（批次的主檔欄位已被退回沖掉時，刪除被 guard 擋死；給「只刪紀錄不動主檔」的明確選項）
@@ -50,12 +73,14 @@
 2. **FastAPI async def ＋ 重計算 ＝ 凍住整個 event loop**：重活端點一律 sync `def`（自動進 threadpool）。calc-preview 曾因此把全站（含寫主檔、health）拖到逾時。
 3. **同一張單 BOM 內同料號多筆**：寫入端逐筆覆寫同組欄位、結存累積到最後一筆（結存正確、F 欄顯示只剩最後一筆的量）。核對/比對邏輯必須拿「最後一筆」期望值（`main_reconcile._dedupe_plan_rows`）。
 4. **退回＝整份主檔備份覆蓋**：備份時點之後寫入的一切（不良品、多打）都會消失；已有警告＋補回機制，但改退回邏輯時要記得這個語意。
-5. **Cloudflare 100 秒斷頭**：任何可能超過 100 秒的同步端點都會 524。長活一律 job＋輪詢。
+5. **Cloudflare 100 秒斷頭**：任何可能超過 100 秒的同步端點都會 524。長活一律 job＋輪詢（範本：commit-job、draft_jobs、rollback-batch）。
 6. **寫主檔 job 存記憶體**：容器重啟（watchtower 部署）job 就消失，前端會優雅 404；部署時間點注意別跟 Andy 寫入撞車。
 7. **批次代碼（如 6-1）≠ 時間順序**；批次的 dispatched_at 早於它自己的庫存 audit 時間戳——切時間點用「該批最後一筆 consumed_at」（cutoff_at），用 dispatched_at 會雙扣（已炸過，有回歸測試）。
 8. **Codex CLI 在這台機器的沙箱跑不了測試**（Temp 權限），跑了必卡死。若用 codex exec 派工，prompt 一定加「不要自己跑任何測試，寫完即回報」；測試由外部跑。
 9. Pydantic 版本注意：AGENTS.md 寫 v1，但 runtime 對 `.dict()`/`utcnow` 出 v2 式棄用警告——動 models 前先實際確認。
 10. 這台 Docker 偶發整個卡死（CLI 全 timeout、watchtower 停擺、容器照常服務）：`wsl --shutdown` 連 VM 重開才有效，重啟後容器會自己回來。
+11. **大檔拆分政策**：`app/database.py`、`static/modules/schedule.js`、`app/routers/schedule.py` 很大，只在「這次要改的區塊」順手漸進拆出，不做一次性大重構。
+12. `.codex-task-*.md`（10 個）目前**有被 git 追蹤**；要不要清掉 / 移出追蹤還沒決定。
 
 ## 6. 環境與憑證
 

@@ -233,3 +233,17 @@ cancelled（已取消，可恢復）
 - JavaScript：2 格縮排，ES module（`import/export`），底線前綴表私有（`_rows`）
 - 命名：後端 snake_case，前端 camelCase
 - 所有使用者可見的文字用**繁體中文**
+
+---
+
+## 近期現況（v2026.12.09.8，詳見 `HANDOVER.md` §3 與 `app/version_info.py`）
+
+> 上方目錄結構、API 表是早期版本，未列出 ERP / 低庫存等後來新增的模組；以實際檔案為準。
+
+- **測試**：`PYTHONUTF8=1 .omc/verify-venv/Scripts/python.exe -m pytest`（全域 Python313 會壞）。
+- **客供料**：一律用 `app/services/customer_supplied.py` 的 `is_customer_supplied()`——料號以 `-TAB` **結尾**才算（`OC-10935B-TAB-C` 不算）。低庫存、缺料 / 缺料採購清單排除 -TAB；右側補料明細（含客供料區段）與一鍵調撥 002 → 015 照舊列出。`bom_parser` 的 `BomComponent.is_customer_supplied` 固定 `False`（已知、刻意不改；只有 `overrun_deduction` 讀它）。
+- **長時間工作一律背景 job＋輪詢**（Cloudflare 100 秒會 524）：寫主檔 commit-job、副檔 `app/services/draft_jobs.py` ＋ `static/modules/draft_jobs.js`（`/api/schedule/drafts/*/save-job`、`/draft-download-job/*`、`/draft-jobs/*`）、退回選取的單 `/api/schedule/rollback-batch/*`。job 存記憶體，重啟即消失。
+- **`app/routers/schedule.py`**：同步端點用 plain `def`（進 threadpool，別用 async def 做重活）；寫入類端點加 `_serialized_handler`（RLock 依序執行）。`PRAGMA journal_mode=WAL` 在 `init_db()` 設一次。`st_reconcile` 停損是單一交易。
+- **前端第三方套件**：`static/vendor/`（luckysheet 2.1.13、sortablejs 1.15.2），不連 CDN；`.gitignore` 有 `!static/vendor/**/dist/` 例外。
+- **部署**：push main → GitHub Actions 建 ghcr 映像 → HV-MAIL 上 watchtower 拉新版。compose 預設 `WATCHTOWER_POLL_INTERVAL` 60 秒，但線上實際每 5 分鐘輪詢（2026-12-09 log）。
+- **大檔拆分**：`app/database.py`、`static/modules/schedule.js`、`app/routers/schedule.py` 只在本次要改的區塊漸進拆，不做大重構。
