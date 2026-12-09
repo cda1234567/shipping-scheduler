@@ -1918,6 +1918,15 @@ function isOpenTextPart(partNumber) {
   return normalizePartKey(partNumber).endsWith("-TAB");
 }
 
+function isCustomerSuppliedTabPart(partNumber) {
+  return normalizePartKey(partNumber).endsWith("-TAB");
+}
+
+// R-D1：補料明細面板不列 -TAB 客供料（一鍵調撥不受影響）。
+function excludeCustomerSuppliedTabParts(items) {
+  return (Array.isArray(items) ? items : []).filter(item => !isCustomerSuppliedTabPart(item?.part_number));
+}
+
 function getPurchaseReminderThreshold(partNumber) {
   const key = normalizePartKey(partNumber);
   const moq = Math.max(0, Number(_moq?.[key] || 0) || 0);
@@ -2202,9 +2211,9 @@ function mergePostDispatchShortageLists(...lists) {
 }
 
 function syncPostDispatchShortagesFromCompletedDrafts() {
-  _postDispatchShortages = mergePostDispatchShortageLists(
+  _postDispatchShortages = excludeCustomerSuppliedTabParts(mergePostDispatchShortageLists(
     buildPostDispatchShortagesFromCompletedDrafts(),
-  );
+  ));
 }
 
 // ── Actions ───────────────────────────────────────────────────────────────────
@@ -5712,12 +5721,11 @@ function renderMainStockReadError(scroll) {
 }
 
 function renderShortagePanel(shortages, csShortages = [], mainDeficits = []) {
+  shortages = excludeCustomerSuppliedTabParts(shortages);
+  csShortages = excludeCustomerSuppliedTabParts(csShortages);
+  mainDeficits = excludeCustomerSuppliedTabParts(mainDeficits);
   _rightPanelMode = "shortages";
-  _lastShortagePanelData = {
-    shortages: Array.isArray(shortages) ? shortages : [],
-    csShortages: Array.isArray(csShortages) ? csShortages : [],
-    mainDeficits: Array.isArray(mainDeficits) ? mainDeficits : [],
-  };
+  _lastShortagePanelData = { shortages, csShortages, mainDeficits };
   const scroll = document.getElementById("right-scroll");
   const orderShortageCount = shortages.length + csShortages.length;
   const totalCount = orderShortageCount + mainDeficits.length;
@@ -6081,10 +6089,10 @@ function shortageItemHtml(s, isCS) {
 let _postDispatchShortages = [];
 
 function showPostDispatchShortages(shortages) {
-  _postDispatchShortages = mergePostDispatchShortageLists(
+  _postDispatchShortages = excludeCustomerSuppliedTabParts(mergePostDispatchShortageLists(
     buildPostDispatchShortagesFromResponse(shortages),
     buildPostDispatchShortagesFromCompletedDrafts(),
-  );
+  ));
   renderPostDispatchPanel();
 }
 
