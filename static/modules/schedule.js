@@ -69,6 +69,9 @@ const COMMIT_DRAFT_JOB_STORAGE_KEY = "shippingScheduler.commitDraftJob";
 const COMMIT_DRAFT_JOB_POLL_MS = 1500;
 const COMMIT_DRAFT_JOB_STUCK_MS = 10 * 60 * 1000;
 let _commitDraftJobPollTimer = null;
+const ROLLBACK_BATCH_JOB_STORAGE_KEY = "shippingScheduler.rollbackBatchJob";
+const ROLLBACK_BATCH_POLL_MS = 2000;
+let _rollbackBatchPolling = false;
 
 // ── Public ────────────────────────────────────────────────────────────────────
 export async function initSchedule(onRefreshMain) {
@@ -115,6 +118,7 @@ export async function initSchedule(onRefreshMain) {
     _scheduleInitialized = true;
   }
   resumeCommitDraftJobIfNeeded();
+  void resumeRollbackBatchJobIfNeeded();
   await refresh();
 }
 
@@ -4915,11 +4919,93 @@ export function formatRollbackSelectedResult(result) {
   return lines.join("\n");
 }
 
+function rollbackBatchProgressText(job) {
+  const total = Number(job?.total || 0);
+  const done = Number(job?.done || 0);
+  if (job?.stage === "planning") return `退回中：試算 ${total} 筆...`;
+  if (job?.stage === "finishing") return `退回中 ${done}/${total}：更新待發料草稿...`;
+  const current = job?.current;
+  const name = current ? [current.po_number, current.model].filter(Boolean).join(" ") : "";
+  return `退回中 ${done}/${total}${name ? `：${name}` : ""}...`;
+}
+
+function rollbackBatchButton() {
+  return document.getElementById("btn-completed-rollback-selected");
+}
+
+// 每 2 秒查一次背景退回進度；單次查詢失敗不算失敗，繼續查。
+async function pollRollbackBatchJob(jobId) {
+  let job = null;
+  while (true) {
+    try {
+      job = await apiJson(`/api/schedule/rollback-batch/status/${encodeURIComponent(jobId)}`);
+    } catch (error) {
+      if (error.status === 404) throw error;
+      console.warn("[rollback-batch] poll failed, retrying", error);
+      showToast("退回中（暫時查不到進度，繼續等待）...", { sticky: true });
+      await new Promise(resolve => setTimeout(resolve, ROLLBACK_BATCH_POLL_MS));
+      continue;
+    }
+    if (job.status !== "running") return job;
+    const text = rollbackBatchProgressText(job);
+    const button = rollbackBatchButton();
+    if (button) { button.disabled = true; button.textContent = text; }
+    showToast(text, { sticky: true });
+    await new Promise(resolve => setTimeout(resolve, ROLLBACK_BATCH_POLL_MS));
+  }
+}
+
+async function finishRollbackBatchJob(job) {
+  try { localStorage.removeItem(ROLLBACK_BATCH_JOB_STORAGE_KEY); } catch (_) {}
+  const result = job.result || { ok: false, message: job.message || job.error || "批次退回中斷", rolled_back: job.rolled_back, not_rolled_back: job.not_rolled_back };
+  (result.rolled_back || []).forEach(item => _completedCheckedIds.delete(item.order_id));
+  const text = formatRollbackSelectedResult(result);
+  showToast(text, { sticky: true, tone: result.ok ? "success" : "error" });
+  if (!result.ok) alert(text);
+  await Promise.all([refresh(), refreshCompleted()]);
+  if (_onRefreshMain) await _onRefreshMain();
+}
+
+async function runRollbackBatchJob(jobId) {
+  if (_rollbackBatchPolling) return;
+  _rollbackBatchPolling = true;
+  const button = rollbackBatchButton();
+  try {
+    const job = await pollRollbackBatchJob(jobId);
+    await finishRollbackBatchJob(job);
+  } catch (error) {
+    try { localStorage.removeItem(ROLLBACK_BATCH_JOB_STORAGE_KEY); } catch (_) {}
+    showToast("退回選取的單：查不到執行結果（" + error.message + "），請重新整理確認已發料清單", { tone: "error", sticky: true });
+  } finally {
+    _rollbackBatchPolling = false;
+    if (button) { button.textContent = "退回選取的單"; button.disabled = getCompletedCheckedOrderIds().length === 0; }
+  }
+}
+
+// 重新整理頁面後：有一批還在跑就接著顯示進度；這個瀏覽器啟動的那批若已在重整期間跑完，補顯示結果。
+async function resumeRollbackBatchJobIfNeeded() {
+  if (_rollbackBatchPolling) return;
+  let latest = null;
+  try {
+    latest = await apiJson("/api/schedule/rollback-batch/status/latest");
+  } catch (_) {
+    return;
+  }
+  if (!latest?.job_id) return;
+  let storedJobId = "";
+  try { storedJobId = localStorage.getItem(ROLLBACK_BATCH_JOB_STORAGE_KEY) || ""; } catch (_) {}
+  if (latest.status === "running" || storedJobId === latest.job_id) {
+    await runRollbackBatchJob(latest.job_id);
+  }
+}
+
 async function handleRollbackSelected(trigger) {
+  if (_rollbackBatchPolling) { showToast("已有一批退回正在執行，請等它完成"); return; }
   const orderIds = getCompletedCheckedOrderIds();
   if (!orderIds.length) { showToast("請先勾選要退回的單"); return; }
-  const button = trigger || document.getElementById("btn-completed-rollback-selected");
+  const button = trigger || rollbackBatchButton();
   const originalText = button?.textContent || "退回選取的單";
+  let jobId = "";
   try {
     if (button) { button.disabled = true; button.textContent = "試算中..."; }
     const plan = await apiPost("/api/schedule/rollback-batch/plan", { order_ids: orderIds });
@@ -4930,22 +5016,26 @@ async function handleRollbackSelected(trigger) {
     }
     if (!confirm(buildRollbackSelectedConfirmText(plan))) return;
     if (button) button.textContent = "退回中...";
-    const result = await apiPost("/api/schedule/rollback-batch/execute", {
+    const started = await apiPost("/api/schedule/rollback-batch/execute", {
       order_ids: orderIds,
       confirm: true,
       acknowledge_full: Boolean(plan.needs_full_restore),
     });
-    (result.rolled_back || []).forEach(item => _completedCheckedIds.delete(item.order_id));
-    const text = formatRollbackSelectedResult(result);
-    showToast(text, { sticky: true, tone: result.ok ? "success" : "error" });
-    if (!result.ok) alert(text);
-    await Promise.all([refresh(), refreshCompleted()]);
-    if (_onRefreshMain) await _onRefreshMain();
+    jobId = started.job_id;
+    try { localStorage.setItem(ROLLBACK_BATCH_JOB_STORAGE_KEY, jobId); } catch (_) {}
+    showToast(`退回中 0/${started.total}...`, { sticky: true });
   } catch (error) {
-    showToast("退回選取的單失敗：" + error.message, { tone: "error", sticky: true });
+    const runningJobId = error.status === 409 ? String(error.payload?.detail?.job_id || "") : "";
+    if (runningJobId) {
+      jobId = runningJobId;
+      showToast(error.message, { sticky: true });
+    } else {
+      showToast("退回選取的單失敗：" + error.message, { tone: "error", sticky: true });
+    }
   } finally {
-    if (button) { button.textContent = originalText; button.disabled = getCompletedCheckedOrderIds().length === 0; }
+    if (!jobId && button) { button.textContent = originalText; button.disabled = getCompletedCheckedOrderIds().length === 0; }
   }
+  if (jobId) await runRollbackBatchJob(jobId);
 }
 
 async function handleRollbackDispatch(orderId, trigger) {

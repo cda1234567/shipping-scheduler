@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
+import uuid
 from typing import Callable, Optional
 
 from .. import database as db
@@ -119,6 +121,7 @@ def execute(
     rollback_one: Callable[[dict], dict],
     after_each: Optional[Callable[[dict, dict], None]] = None,
     evaluator: Optional[Callable[[dict], dict]] = None,
+    before_each: Optional[Callable[[dict], None]] = None,
 ) -> dict:
     """依新→舊逐筆精準退回。需 confirm=True；有需整檔還原的單時還需 acknowledge_full=True（那些單會略過不動）。"""
     if confirm is not True:
@@ -150,6 +153,11 @@ def execute(
         if last_mtime is not None and main_path == last_main_path and _mtime(main_path) != last_mtime:
             failure = {**item, "error": "主檔在批次退回期間被其他人寫入，已停止"}
             break
+        if before_each:
+            try:
+                before_each(item)
+            except Exception as exc:
+                log.warning("batch rollback pre-step failed: %s", exc)
         try:
             result = rollback_one(session)
         except PreciseRollbackUnavailable as exc:
@@ -186,3 +194,164 @@ def execute(
             + (f"；{len(skipped_full)} 筆需整檔還原未處理" if skipped_full else "")
         ),
     }
+
+
+# ── 背景執行（v2026.12.09.5）──────────────────────────────────────────────
+# 每筆精準退回要讀寫一次大主檔（約 10 秒以上），18 筆就超過 Cloudflare 100 秒上限（HTTP 524）。
+# 改成背景執行：同一時間只跑一批，狀態放記憶體，前端輪詢進度；保留最後一批的結果供重新整理後查詢。
+
+MAX_KEPT_JOBS = 20
+
+_JOB_LOCK = threading.Lock()
+_JOBS: dict[str, dict] = {}
+_LATEST_JOB_ID = ""
+
+
+def _now_text() -> str:
+    from .local_time import local_now
+    return local_now().strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _job_view(job: dict) -> dict:
+    view = {key: value for key, value in job.items() if key != "orders"}
+    view["rolled_back"] = list(job["rolled_back"])
+    view["not_rolled_back"] = list(job["not_rolled_back"])
+    view["done"] = len(job["rolled_back"])
+    return view
+
+
+def get_running_job() -> Optional[dict]:
+    with _JOB_LOCK:
+        for job in _JOBS.values():
+            if job["status"] == "running":
+                return _job_view(job)
+    return None
+
+
+def get_job(job_id: str) -> Optional[dict]:
+    with _JOB_LOCK:
+        job = _JOBS.get(str(job_id or ""))
+        return _job_view(job) if job else None
+
+
+def get_latest_job() -> Optional[dict]:
+    with _JOB_LOCK:
+        job = _JOBS.get(_LATEST_JOB_ID)
+        return _job_view(job) if job else None
+
+
+def busy_message(job: dict) -> str:
+    return (f"已有一批「退回選取的單」正在執行（{job.get('done', 0)}/{job.get('total', 0)}，job {job.get('job_id')}），"
+            "請等它完成後再試")
+
+
+class JobProgress:
+    """給背景工作回報進度用（執行緒安全）。"""
+
+    def __init__(self, job_id: str):
+        self.job_id = job_id
+
+    def _update(self, fn: Callable[[dict], None]) -> None:
+        with _JOB_LOCK:
+            job = _JOBS.get(self.job_id)
+            if job:
+                fn(job)
+
+    def stage(self, stage: str) -> None:
+        self._update(lambda job: job.update(stage=stage))
+
+    def start_item(self, item: dict) -> None:
+        self._update(lambda job: job.update(stage="rolling_back", current=dict(item)))
+
+    def item_done(self, item: dict) -> None:
+        def apply(job):
+            job["rolled_back"].append(dict(item))
+            job["current"] = None
+        self._update(apply)
+
+
+def start_job(order_ids, work: Callable[[JobProgress], dict]) -> dict:
+    """先同步驗證（不合法直接 raise BatchRollbackError），再開一個背景執行緒跑 work(progress)。
+
+    work 回傳的 dict 就是原本同步 API 的結果；work 丟例外時，狀態為 failed，
+    並列出已退回 / 未退回的單（不會默默做一半）。
+    """
+    global _LATEST_JOB_ID
+    running = get_running_job()
+    if running:
+        raise BatchRollbackError(409, busy_message(running))
+    targets = collect_targets(order_ids)
+    orders = [{**_order_label(t["order"]), "session_id": int(t["session"]["id"]),
+               "dispatched_at": str(t["session"].get("dispatched_at") or "")} for t in targets]
+    job_id = uuid.uuid4().hex[:12]
+    with _JOB_LOCK:
+        for job in _JOBS.values():
+            if job["status"] == "running":
+                raise BatchRollbackError(409, busy_message(_job_view(job)))
+        _JOBS[job_id] = {
+            "job_id": job_id,
+            "status": "running",
+            "stage": "planning",
+            "total": len(orders),
+            "orders": orders,
+            "current": None,
+            "rolled_back": [],
+            "not_rolled_back": [],
+            "result": None,
+            "ok": None,
+            "message": "",
+            "error": "",
+            "started_at": _now_text(),
+            "finished_at": "",
+        }
+        _LATEST_JOB_ID = job_id
+        finished = [key for key, job in _JOBS.items() if job["status"] != "running"]
+        for key in finished[:max(0, len(_JOBS) - MAX_KEPT_JOBS)]:
+            _JOBS.pop(key, None)
+        view = _job_view(_JOBS[job_id])
+    threading.Thread(target=_run_job, args=(job_id, work), name=f"batch-rollback-{job_id}", daemon=True).start()
+    return view
+
+
+def _run_job(job_id: str, work: Callable[[JobProgress], dict]) -> None:
+    progress = JobProgress(job_id)
+    try:
+        result = work(progress) or {}
+    except Exception as exc:
+        log.exception("batch rollback job %s failed", job_id)
+        error = exc.message if isinstance(exc, BatchRollbackError) else str(exc)
+        with _JOB_LOCK:
+            job = _JOBS[job_id]
+            done_ids = {int(i["order_id"]) for i in job["rolled_back"]}
+            current = job.get("current")
+            failure = {**current, "error": f"退回失敗：{error}"} if current else None
+            not_done = [failure if failure and o["order_id"] == failure["order_id"] else o
+                        for o in job["orders"] if int(o["order_id"]) not in done_ids]
+            job.update(
+                status="failed", stage="failed", ok=False, error=error, current=None,
+                not_rolled_back=not_done,
+                message=(f"批次退回中斷：{error}；已退回 {len(done_ids)} 筆，未退回 {len(not_done)} 筆"),
+                finished_at=_now_text(),
+            )
+            job["result"] = {
+                "ok": False, "executed": bool(done_ids), "stopped": True,
+                "rolled_back": list(job["rolled_back"]), "not_rolled_back": not_done,
+                "skipped_full": [], "failure": failure, "message": job["message"],
+            }
+        return
+    with _JOB_LOCK:
+        job = _JOBS[job_id]
+        job.update(
+            status="done", stage="done", ok=bool(result.get("ok")), current=None, result=result,
+            message=str(result.get("message") or ""),
+            rolled_back=list(result.get("rolled_back") or []),
+            not_rolled_back=list(result.get("not_rolled_back") or []),
+            finished_at=_now_text(),
+        )
+
+
+def _reset_jobs_for_tests() -> None:
+    global _LATEST_JOB_ID
+    with _JOB_LOCK:
+        _JOBS.clear()
+        _LATEST_JOB_ID = ""

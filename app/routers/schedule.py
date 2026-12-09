@@ -1823,23 +1823,28 @@ def _after_batch_precise_rollback(order: dict, result: dict) -> None:
         pass
 
 
-@router.post("/schedule/rollback-batch/execute")
-async def rollback_batch_execute(req: BatchRollbackRequest):
-    """退回選取的單：依新→舊逐筆精準退回；有需整檔還原的單會先停下（需 acknowledge_full 確認，且那些單不處理）；
-    中途失敗就停止剩下的，回報已退回 / 未退回。"""
-    def run():
-        return batch_rollback.execute(
-            req.order_ids,
-            confirm=req.confirm,
-            acknowledge_full=req.acknowledge_full,
-            rollback_one=lambda session: _precise_rollback_dispatch_session(session, backup_dir=str(BACKUP_DIR)),
-            after_each=_after_batch_precise_rollback,
-        )
-    try:
-        result = await run_in_threadpool(run)
-    except batch_rollback.BatchRollbackError as exc:
-        raise HTTPException(exc.status, exc.message) from exc
+def _run_batch_rollback_job(req: BatchRollbackRequest, progress: batch_rollback.JobProgress) -> dict:
+    """背景執行緒：依新→舊逐筆精準退回，最後更新待發料草稿與操作日誌（同原本同步版）。"""
+    def after_each(order: dict, result: dict) -> None:
+        progress.item_done(current_item.get("item") or {"order_id": int(order.get("id") or 0)})
+        _after_batch_precise_rollback(order, result)
+
+    current_item: dict = {}
+
+    def before_each(item: dict) -> None:
+        current_item["item"] = item
+        progress.start_item(item)
+
+    result = batch_rollback.execute(
+        req.order_ids,
+        confirm=req.confirm,
+        acknowledge_full=req.acknowledge_full,
+        rollback_one=lambda session: _precise_rollback_dispatch_session(session, backup_dir=str(BACKUP_DIR)),
+        after_each=after_each,
+        before_each=before_each,
+    )
     if result.get("rolled_back"):
+        progress.stage("finishing")
         try:
             active_order_ids = [int(item["order_id"]) for item in db.get_active_merge_drafts()
                                 if item.get("order_id") is not None]
@@ -1852,6 +1857,40 @@ async def rollback_batch_execute(req: BatchRollbackRequest):
             f"批次退回選取的單：{result.get('message')}",
         )
     return result
+
+
+@router.post("/schedule/rollback-batch/execute")
+async def rollback_batch_execute(req: BatchRollbackRequest):
+    """退回選取的單（背景執行）：驗證後立刻回 job_id，前端用 /rollback-batch/status/{job_id} 輪詢。
+    依新→舊逐筆精準退回；有需整檔還原的單會先停下（需 acknowledge_full 確認，且那些單不處理）；
+    中途失敗就停止剩下的，回報已退回 / 未退回。同一時間只能跑一批（否則 409）。"""
+    if req.confirm is not True:
+        raise HTTPException(400, "需確認後才會退回（confirm=true）")
+    try:
+        job = await run_in_threadpool(
+            batch_rollback.start_job, req.order_ids, lambda progress: _run_batch_rollback_job(req, progress),
+        )
+    except batch_rollback.BatchRollbackError as exc:
+        if exc.status == 409:
+            running = batch_rollback.get_running_job() or {}
+            raise HTTPException(409, {"message": exc.message, "job_id": running.get("job_id", "")}) from exc
+        raise HTTPException(exc.status, exc.message) from exc
+    return {"ok": True, "job_id": job["job_id"], "total": job["total"], "status": job["status"]}
+
+
+@router.get("/schedule/rollback-batch/status/latest")
+async def rollback_batch_status_latest():
+    """最近一批「退回選取的單」的狀態（執行中或最後完成的）；沒有就回 status=none。"""
+    job = batch_rollback.get_latest_job()
+    return job or {"status": "none"}
+
+
+@router.get("/schedule/rollback-batch/status/{job_id}")
+async def rollback_batch_status(job_id: str):
+    job = batch_rollback.get_job(job_id)
+    if not job:
+        raise HTTPException(404, "找不到這批退回的執行紀錄（伺服器可能已重新啟動），請重新整理確認結果")
+    return job
 
 
 @router.post("/schedule/orders/{order_id}/rollback")

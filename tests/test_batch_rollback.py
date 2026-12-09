@@ -1,3 +1,5 @@
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -157,6 +159,8 @@ class BatchRollbackApiTests(unittest.TestCase):
         p = patch("app.routers.schedule.batch_rollback.db", FakeDb())
         p.start()
         self.addCleanup(p.stop)
+        batch_rollback._reset_jobs_for_tests()
+        self.addCleanup(batch_rollback._reset_jobs_for_tests)
         self.edit = patch("app.services.edit_auth.request_requires_edit_auth", return_value=False)
 
     def test_plan_endpoint_read_only(self):
@@ -169,20 +173,166 @@ class BatchRollbackApiTests(unittest.TestCase):
         self.assertEqual([o["order_id"] for o in resp.json()["orders"]], [3, 1])
         do_rb.assert_not_called()
 
-    def test_execute_endpoint_uses_precise_rollback(self):
+    def _wait(self, job_id, timeout=10):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            resp = self.client.get(f"/api/schedule/rollback-batch/status/{job_id}")
+            self.assertEqual(resp.status_code, 200, resp.text)
+            if resp.json()["status"] != "running":
+                return resp.json()
+            time.sleep(0.02)
+        self.fail("job did not finish")
+
+    def test_execute_endpoint_starts_job_and_polls_to_completion(self):
         fake = FakeDb()
         with patch("app.routers.schedule.batch_rollback.db", fake), \
              patch("app.services.batch_rollback.evaluate_precise_rollback", return_value={"ok": True}), \
              patch("app.routers.schedule._precise_rollback_dispatch_session", return_value={"ok": True, "precise": {}}) as do_rb, \
+             patch("app.routers.schedule.db.log_activity") as log_act, \
+             patch("app.routers.schedule.db.get_active_merge_drafts", return_value=[{"order_id": 9}]), \
+             patch("app.routers.schedule.rebuild_merge_drafts") as rebuild:
+            resp = self.client.post("/api/schedule/rollback-batch/execute",
+                                    json={"order_ids": [1, 2], "confirm": True})
+            if resp.status_code in (401, 403):
+                self.skipTest("edit auth required in this env")
+            self.assertEqual(resp.status_code, 200, resp.text)
+            body = resp.json()
+            self.assertEqual((body["ok"], body["status"], body["total"]), (True, "running", 2))
+            job = self._wait(body["job_id"])
+        self.assertEqual(job["status"], "done")
+        self.assertEqual([c.args[0]["order_id"] for c in do_rb.call_args_list], [2, 1])
+        self.assertTrue(job["result"]["ok"])
+        self.assertEqual(job["done"], 2)
+        self.assertEqual([i["order_id"] for i in job["rolled_back"]], [2, 1])
+        self.assertEqual(job["message"], "已退回 2 筆")
+        rebuild.assert_called_once_with([9])
+        self.assertIn("order_rollback_batch", [c.args[0] for c in log_act.call_args_list])
+        latest = self.client.get("/api/schedule/rollback-batch/status/latest").json()
+        self.assertEqual(latest["job_id"], body["job_id"])
+        self.assertEqual(latest["status"], "done")
+
+    def test_second_execute_while_running_409_and_progress(self):
+        fake = FakeDb()
+        gate = threading.Event()
+        entered = threading.Event()
+
+        def slow_rollback(session, backup_dir=None):
+            entered.set()
+            gate.wait(10)
+            fake.active.pop(session["order_id"], None)
+            return {"ok": True, "precise": {}}
+        with patch("app.routers.schedule.batch_rollback.db", fake), \
+             patch("app.services.batch_rollback.evaluate_precise_rollback", return_value={"ok": True}), \
+             patch("app.routers.schedule._precise_rollback_dispatch_session", side_effect=slow_rollback), \
              patch("app.routers.schedule.db.log_activity"), \
              patch("app.routers.schedule.db.get_active_merge_drafts", return_value=[]):
             resp = self.client.post("/api/schedule/rollback-batch/execute",
-                                    json={"order_ids": [1, 2], "confirm": True})
+                                    json={"order_ids": [1, 3], "confirm": True})
+            if resp.status_code in (401, 403):
+                self.skipTest("edit auth required in this env")
+            job_id = resp.json()["job_id"]
+            try:
+                self.assertTrue(entered.wait(5))
+                status = self.client.get(f"/api/schedule/rollback-batch/status/{job_id}").json()
+                self.assertEqual(status["status"], "running")
+                self.assertEqual(status["current"]["order_id"], 3)
+                self.assertEqual(status["done"], 0)
+                latest = self.client.get("/api/schedule/rollback-batch/status/latest").json()
+                self.assertEqual((latest["job_id"], latest["status"]), (job_id, "running"))
+                second = self.client.post("/api/schedule/rollback-batch/execute",
+                                          json={"order_ids": [2], "confirm": True})
+                self.assertEqual(second.status_code, 409, second.text)
+                self.assertEqual(second.json()["detail"]["job_id"], job_id)
+                self.assertIn("正在執行", second.json()["detail"]["message"])
+            finally:
+                gate.set()
+            job = self._wait(job_id)
+        self.assertEqual(job["status"], "done")
+        self.assertEqual([i["order_id"] for i in job["rolled_back"]], [3, 1])
+
+    def test_partial_failure_reported_in_job(self):
+        fake = FakeDb()
+
+        def rollback(session, backup_dir=None):
+            if session["order_id"] == 2:
+                raise PermissionError("locked")
+            fake.active.pop(session["order_id"], None)
+            return {"ok": True, "precise": {}}
+        with patch("app.routers.schedule.batch_rollback.db", fake), \
+             patch("app.services.batch_rollback.evaluate_precise_rollback", return_value={"ok": True}), \
+             patch("app.routers.schedule._precise_rollback_dispatch_session", side_effect=rollback), \
+             patch("app.routers.schedule.db.log_activity"), \
+             patch("app.routers.schedule.db.get_active_merge_drafts", return_value=[]):
+            resp = self.client.post("/api/schedule/rollback-batch/execute",
+                                    json={"order_ids": [1, 2, 3], "confirm": True})
+            if resp.status_code in (401, 403):
+                self.skipTest("edit auth required in this env")
+            job = self._wait(resp.json()["job_id"])
+        self.assertEqual(job["status"], "done")
+        self.assertFalse(job["ok"])
+        self.assertEqual([i["order_id"] for i in job["rolled_back"]], [3])
+        self.assertEqual([i["order_id"] for i in job["not_rolled_back"]], [2, 1])
+        self.assertIn("鎖定", job["result"]["failure"]["error"])
+        self.assertIn("剩下的已停止", job["message"])
+
+    def test_unexpected_crash_marks_failed_with_done_and_not_done(self):
+        class CrashDb(FakeDb):
+            def get_active_dispatch_session(self, oid):
+                if oid == 1 and 3 not in self.active:
+                    raise RuntimeError("disk gone")
+                return super().get_active_dispatch_session(oid)
+        fake = CrashDb()
+
+        def rollback(session, backup_dir=None):
+            fake.active.pop(session["order_id"], None)
+            return {"ok": True, "precise": {}}
+        with patch("app.routers.schedule.batch_rollback.db", fake), \
+             patch("app.services.batch_rollback.evaluate_precise_rollback", return_value={"ok": True}), \
+             patch("app.routers.schedule._precise_rollback_dispatch_session", side_effect=rollback), \
+             patch("app.routers.schedule.db.log_activity"):
+            resp = self.client.post("/api/schedule/rollback-batch/execute",
+                                    json={"order_ids": [1, 3], "confirm": True})
+            if resp.status_code in (401, 403):
+                self.skipTest("edit auth required in this env")
+            job = self._wait(resp.json()["job_id"])
+        self.assertEqual(job["status"], "failed")
+        self.assertFalse(job["ok"])
+        self.assertEqual([i["order_id"] for i in job["rolled_back"]], [3])
+        self.assertEqual([i["order_id"] for i in job["not_rolled_back"]], [1])
+        self.assertIn("disk gone", job["message"])
+        self.assertEqual([i["order_id"] for i in job["result"]["rolled_back"]], [3])
+
+    def test_full_restore_needed_without_ack_job_stops_before_anything(self):
+        fake = FakeDb()
+        with patch("app.routers.schedule.batch_rollback.db", fake), \
+             patch("app.services.batch_rollback.evaluate_precise_rollback",
+                   side_effect=lambda s: {"ok": s["order_id"] != 1, "reason": "x"}), \
+             patch("app.routers.schedule._precise_rollback_dispatch_session") as do_rb:
+            resp = self.client.post("/api/schedule/rollback-batch/execute",
+                                    json={"order_ids": [1, 3], "confirm": True})
+            if resp.status_code in (401, 403):
+                self.skipTest("edit auth required in this env")
+            job = self._wait(resp.json()["job_id"])
+        do_rb.assert_not_called()
+        self.assertFalse(job["result"]["executed"])
+        self.assertTrue(job["result"]["stopped"])
+
+    def test_invalid_orders_rejected_synchronously(self):
+        with patch("app.routers.schedule._precise_rollback_dispatch_session") as do_rb:
+            resp = self.client.post("/api/schedule/rollback-batch/execute",
+                                    json={"order_ids": [1, 4], "confirm": True})
         if resp.status_code in (401, 403):
             self.skipTest("edit auth required in this env")
-        self.assertEqual(resp.status_code, 200, resp.text)
-        self.assertEqual([c.args[0]["order_id"] for c in do_rb.call_args_list], [2, 1])
-        self.assertTrue(resp.json()["ok"])
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("整批未執行", resp.json()["detail"])
+        do_rb.assert_not_called()
+        self.assertEqual(self.client.get("/api/schedule/rollback-batch/status/latest").json()["status"], "none")
+
+    def test_status_unknown_job_404(self):
+        resp = self.client.get("/api/schedule/rollback-batch/status/nope")
+        if resp.status_code in (401, 403):
+            self.skipTest("edit auth required in this env")
+        self.assertEqual(resp.status_code, 404)
 
     def test_execute_without_confirm_400(self):
         with patch("app.routers.schedule._precise_rollback_dispatch_session") as do_rb:
@@ -203,6 +353,9 @@ class BatchRollbackFrontendTests(unittest.TestCase):
         self.assertIn("退回選取的單", html)
         self.assertIn("/api/schedule/rollback-batch/plan", js)
         self.assertIn("/api/schedule/rollback-batch/execute", js)
+        self.assertIn("/api/schedule/rollback-batch/status/", js)
+        self.assertIn("/api/schedule/rollback-batch/status/latest", js)
+        self.assertIn("ROLLBACK_BATCH_POLL_MS = 2000", js)
         self.assertIn("需整檔還原", js)
         self.assertIn("acknowledge_full", js)
 
