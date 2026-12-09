@@ -197,6 +197,10 @@ async def run_database_backup():
     try:
         backup = db_backup.create_database_backup(reason="manual")
     except Exception as error:
+        try:
+            db_backup._remember_backup_failure(error)
+        except Exception:
+            pass
         raise HTTPException(500, f"建立資料庫備份失敗：{error}") from error
     return {"ok": True, "backup": backup}
 

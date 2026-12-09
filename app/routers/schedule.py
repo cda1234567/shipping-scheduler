@@ -18,7 +18,7 @@ log = logging.getLogger(__name__)
 from dateutil.relativedelta import relativedelta
 from pathlib import Path
 
-from fastapi import APIRouter, UploadFile, File, HTTPException, Request
+from fastapi import APIRouter, UploadFile, File, HTTPException, Query, Request
 from starlette.concurrency import run_in_threadpool
 from ..config import SCHEDULE_DIR, BACKUP_DIR, cfg
 from ..services.main_reader import find_legacy_snapshot_stock_fixes, read_moq, read_stock
@@ -69,7 +69,13 @@ from ..services.merge_drafts import (
     download_merge_draft,
     download_selected_merge_drafts,
     download_selected_committed_merge_drafts,
+    collect_merge_draft_download,
+    collect_selected_merge_drafts_download,
+    collect_selected_committed_merge_drafts_download,
+    build_download_file,
 )
+from ..services import draft_jobs
+from ..services.server_downloads import maybe_server_save_response
 from ..snapshot_sync import refresh_snapshot_from_main
 from ..models import (
     ReorderRequest, UpdateDeliveryRequest, BatchMergeRequest,
@@ -1753,6 +1759,89 @@ def commit_schedule_draft(draft_id: int):
         "shortages": result.shortages,
         "reconcile": result.reconcile,
     }
+
+
+# ── 副檔儲存 / 下載背景 job（Cloudflare 100 秒會 524；舊的同步端點保留相容）─────────
+
+def _start_draft_job(kind: str, key: str, work, *, produces_file: bool = False) -> dict:
+    try:
+        job = draft_jobs.start_job(kind, key, work, produces_file=produces_file)
+    except draft_jobs.DraftJobBusy as exc:
+        raise HTTPException(409, {"message": str(exc), "job_id": exc.job.get("job_id", "")}) from exc
+    return {"ok": True, "job_id": job["job_id"], "status": job["status"], "kind": job["kind"]}
+
+
+def _order_ids_job_key(order_ids) -> str:
+    return ",".join(str(order_id) for order_id in sorted(set(_normalize_order_ids(order_ids))))
+
+
+@router.post("/schedule/drafts/{draft_id}/save-job")
+def start_save_schedule_draft_job(draft_id: int, req: DecisionRequest):
+    """儲存單一副檔（背景）：結果同 PUT /schedule/drafts/{draft_id}。"""
+    draft = db.get_merge_draft(draft_id)
+    if not draft or draft.get("status") != "active":
+        raise HTTPException(404, "找不到副檔草稿")
+    return _start_draft_job("draft-save", str(draft_id), lambda _work_dir: update_schedule_draft(draft_id, req))
+
+
+@router.post("/schedule/drafts/save-job")
+def start_save_selected_schedule_drafts_job(req: BatchDispatchRequest):
+    """批次儲存副檔（背景）：結果同 PUT /schedule/drafts。"""
+    key = _order_ids_job_key(req.order_ids)
+    return _start_draft_job("drafts-save", key, lambda _work_dir: update_selected_schedule_drafts(req))
+
+
+# 下載類 job 用 GET 開始：跟原本 GET 下載一樣在唯讀模式也能用（不產生資料異動，只產生暫存檔）。
+@router.get("/schedule/draft-download-job/draft/{draft_id}")
+def start_download_schedule_draft_job(draft_id: int, file_id: int | None = None):
+    """下載單一副檔（背景產生檔案）：檔案內容同 GET /schedule/drafts/{draft_id}/download。"""
+    def work(work_dir: Path) -> dict:
+        entries, archive_label = collect_merge_draft_download(draft_id, file_id=file_id)
+        return build_download_file(entries, archive_label, work_dir)
+    return _start_draft_job("draft-download", str(draft_id), work, produces_file=True)
+
+
+@router.get("/schedule/draft-download-job/selected")
+def start_download_selected_schedule_drafts_job(order_ids: list[int] = Query(default=[])):
+    """下載勾選訂單的副檔（背景）：檔案內容同 POST /schedule/drafts/download。"""
+    def work(work_dir: Path) -> dict:
+        entries, archive_label = collect_selected_merge_drafts_download(order_ids)
+        return build_download_file(entries, archive_label, work_dir)
+    return _start_draft_job("drafts-download", _order_ids_job_key(order_ids), work, produces_file=True)
+
+
+@router.get("/schedule/draft-download-job/completed")
+def start_download_completed_schedule_drafts_job(order_ids: list[int] = Query(default=[])):
+    """下載已發料副檔（背景重建）：檔案內容同 POST /schedule/completed/drafts/download。"""
+    def work(work_dir: Path) -> dict:
+        try:
+            entries, archive_label = collect_selected_committed_merge_drafts_download(order_ids)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return build_download_file(entries, archive_label, work_dir)
+    return _start_draft_job("completed-drafts-download", _order_ids_job_key(order_ids), work, produces_file=True)
+
+
+@router.get("/schedule/draft-jobs/latest")
+def get_latest_draft_job(kind: str = ""):
+    """最近一個副檔 job（可用 kind 篩選）；沒有就回 status=none。"""
+    return draft_jobs.get_latest_job(kind) or {"status": "none"}
+
+
+@router.get("/schedule/draft-jobs/{job_id}")
+def get_draft_job(job_id: str):
+    job = draft_jobs.get_job(job_id)
+    if not job:
+        raise HTTPException(404, "找不到副檔處理紀錄（伺服器可能已重新啟動），請重新操作")
+    return job
+
+
+@router.get("/schedule/draft-jobs/{job_id}/file")
+def get_draft_job_file(job_id: str, request: Request):
+    file_info = draft_jobs.get_job_file(job_id)
+    if not file_info or not Path(file_info["path"]).exists():
+        raise HTTPException(404, "副檔檔案已過期或尚未產生，請重新下載")
+    return maybe_server_save_response(request, file_info["path"], file_info["filename"], file_info["media_type"])
 
 
 def _get_rollbackable_session(order_id: int) -> tuple[dict, dict]:

@@ -7,14 +7,14 @@
 <link rel="shortcut icon" href="/static/assets/dispatch_app_icon.ico">
 <title>出貨排程系統</title>
 <link rel="stylesheet" href="/static/style.css">
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/luckysheet@2.1.13/dist/plugins/css/pluginsCss.css">
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/luckysheet@2.1.13/dist/plugins/plugins.css">
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/luckysheet@2.1.13/dist/css/luckysheet.css">
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/luckysheet@2.1.13/dist/assets/iconfont/iconfont.css">
-<script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.2/Sortable.min.js"></script>
+<link rel="stylesheet" href="/static/vendor/luckysheet/2.1.13/dist/plugins/css/pluginsCss.css">
+<link rel="stylesheet" href="/static/vendor/luckysheet/2.1.13/dist/plugins/plugins.css">
+<link rel="stylesheet" href="/static/vendor/luckysheet/2.1.13/dist/css/luckysheet.css">
+<link rel="stylesheet" href="/static/vendor/luckysheet/2.1.13/dist/assets/iconfont/iconfont.css">
+<script src="/static/vendor/sortablejs/1.15.2/Sortable.min.js"></script>
 <script src="/static/assets/chart.umd.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/luckysheet@2.1.13/dist/plugins/js/plugin.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/luckysheet@2.1.13/dist/luckysheet.umd.js"></script>
+<script src="/static/vendor/luckysheet/2.1.13/dist/plugins/js/plugin.js"></script>
+<script src="/static/vendor/luckysheet/2.1.13/dist/luckysheet.umd.js"></script>
 </head>
 <body class="app-loading">
 
@@ -41,6 +41,7 @@
     <span id="app-version-label">版本資訊</span>
   </button>
   <span class="spacer"></span>
+  <span id="db-backup-warning-chip" class="app-backup-warning-chip" role="alert" style="display:none"></span>
   <button class="btn btn-sm btn-secondary" id="btn-desktop-controls" title="下載設定" style="display:none">下載設定</button>
   <button class="btn btn-sm btn-secondary" id="btn-edit-auth" title="登入編輯">登入編輯</button>
   <span id="edit-auth-status-chip" class="app-readonly-chip">唯讀</span>
@@ -1185,6 +1186,7 @@ import { initMainPreviewV2, onMainPreviewV2TabActivated, refreshMainPreviewV2 } 
 import { initAlerts, refreshAlerts } from "/static/modules/alerts.js";
 import { initLogs, refreshLogs } from "/static/modules/logs.js";
 import { initDbBackup, refreshDbBackupPanel } from "/static/modules/db_backup.js";
+import { checkDbBackupWarning } from "/static/modules/db_backup.js";
 import { initDesktopBridge, desktopDownload, showDownloadToast } from "/static/modules/desktop_bridge.js";
 import { initVersionInfo } from "/static/modules/version_info.js";
 import { initStInventory } from "/static/modules/st_inventory.js";
@@ -2323,6 +2325,7 @@ async function init() {
   initBomManager(async () => { await refreshSchedule(); }, { autoLoad: false });
   await initAlerts({ autoLoad: false });
   await initDbBackup({ reloadApp: () => refreshCurrentView({ skipDirtyConfirm: true }), autoLoad: false });
+  void checkDbBackupWarning();
   try { await initAnalytics(); } catch (e) { console.warn("initAnalytics failed:", e); }
   try { await initDefectives({ autoLoad: false }); } catch (e) { console.warn("initDefectives failed:", e); }
   try { await initSeaFreight(); } catch (e) { console.warn("initSeaFreight failed:", e); }

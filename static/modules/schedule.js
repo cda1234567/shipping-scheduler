@@ -2,6 +2,7 @@ import { apiJson, apiFetch, apiPost, apiPatch, apiPut, showToast, hideToast, esc
 import { calculate } from "./calculator.js";
 import { isOrderScopedPart } from "./shortage_rules.js";
 import { desktopDownload, showDownloadToast } from "./desktop_bridge.js";
+import { runDraftSaveJob, runDraftDownloadJob, draftJobProgressText } from "./draft_jobs.js";
 import { openShortagePurchase } from "./shortage_po.js";
 import { attachCompletedCodeEditor } from "./completed_code_edit.js";
 
@@ -2364,7 +2365,7 @@ async function saveCurrentDraftFromModal({ silent = false } = {}) {
     if (!key || !decision || decision === "None") return;
     decisions[key] = decision;
   });
-  const response = await apiPut(`/api/schedule/drafts/${_modalDraftId}`, { decisions, supplements });
+  const response = await runDraftSaveJob(`/api/schedule/drafts/${_modalDraftId}/save-job`, { decisions, supplements });
   if (!silent) showToast("副檔已更新");
   await refreshScheduleOnly();
   return response?.draft || null;
@@ -2907,7 +2908,7 @@ async function saveBatchDraftsFromModal({ silent = false } = {}) {
     setLocalDecision(part, decision);
   });
 
-  const response = await apiPut("/api/schedule/drafts", {
+  const response = await runDraftSaveJob("/api/schedule/drafts/save-job", {
     order_ids: targetOrderIds,
     decisions,
     supplements,
@@ -3157,10 +3158,14 @@ async function handleModalDownloadDrafts() {
 
     setModalDownloadProgress(true, "正在下載副檔...", `共 ${targetOrderIds.length} 筆訂單，會依目前副檔內容輸出。`, 58);
     startModalProgressAnimation(92, 220);
-    const result = await desktopDownload({
-      path: "/api/schedule/drafts/download",
-      method: "POST",
-      body: { order_ids: targetOrderIds },
+    const query = targetOrderIds.map(id => `order_ids=${encodeURIComponent(id)}`).join("&");
+    const result = await runDraftDownloadJob(`/api/schedule/draft-download-job/selected?${query}`, {
+      onProgress: progress => setModalDownloadProgress(
+        true,
+        draftJobProgressText(progress, "正在產生副檔..."),
+        `共 ${targetOrderIds.length} 筆訂單，會依目前副檔內容輸出。`,
+        progress?.status === "downloading" ? 95 : 92,
+      ),
     });
     showDownloadToast(result, "副檔");
 
@@ -3872,7 +3877,9 @@ async function downloadDraft(draftId, fileId = null) {
   try {
     const query = fileId ? `?file_id=${encodeURIComponent(fileId)}` : "";
     const result = await withGlobalBusy(
-      () => desktopDownload({ path: `/api/schedule/drafts/${draftId}/download${query}` }),
+      () => runDraftDownloadJob(`/api/schedule/draft-download-job/draft/${draftId}${query}`, {
+        onProgress: progress => setGlobalBusyPercent(_globalBusyPercent, draftJobProgressText(progress, "產生副檔中")),
+      }),
       {
         title: "正在產生副檔",
         detail: "系統會讀取主檔與 BOM 重新整理 Excel，檔案較大時請稍候。",
@@ -4713,11 +4720,12 @@ async function handleCompletedDownloadDrafts() {
 
   try {
     const result = await withGlobalBusy(
-      () => desktopDownload({
-        path: "/api/schedule/completed/drafts/download",
-        method: "POST",
-        body: { order_ids: orderIds },
-      }),
+      () => runDraftDownloadJob(
+        `/api/schedule/draft-download-job/completed?${orderIds.map(id => `order_ids=${encodeURIComponent(id)}`).join("&")}`,
+        {
+          onProgress: progress => setGlobalBusyPercent(_globalBusyPercent, draftJobProgressText(progress, "重新產生已發料副檔中")),
+        },
+      ),
       {
         title: "正在重新產生已發料副檔",
         detail: `共 ${orderIds.length} 筆訂單，會依目前主檔批次欄重新抓上批餘料與補料。`,

@@ -468,8 +468,48 @@ def _build_download_response(file_entries: list[dict], archive_label: str = "副
         )
 
     zip_buffer = io.BytesIO()
+    _write_download_zip(file_entries, zip_buffer)
+    zip_buffer.seek(0)
+    archive_name = build_generated_filename(archive_label, ".zip")
+    if request is not None:
+        server_response = maybe_server_save_bytes_response(request, zip_buffer.getvalue(), archive_name)
+        if server_response is not None:
+            return server_response
+        zip_buffer.seek(0)
+    return StreamingResponse(
+        zip_buffer,
+        media_type="application/zip",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(archive_name)}"},
+    )
+
+
+XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def build_download_file(file_entries: list[dict], archive_label: str, dest_dir: Path) -> dict:
+    """背景 job 用：把下載內容（單檔 xlsx 或多檔 zip）寫到 dest_dir，回傳 path / filename / media_type。
+    內容與同步下載端點相同。"""
+    if not file_entries:
+        raise HTTPException(404, "副檔檔案不存在")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    if len(file_entries) == 1:
+        entry = file_entries[0]
+        target = dest_dir / "result.xlsx"
+        shutil.copyfile(str(entry["path"]), str(target))
+        return {"path": str(target), "filename": entry["download_name"], "media_type": XLSX_MEDIA_TYPE}
+    target = dest_dir / "result.zip"
+    with open(target, "wb") as fh:
+        _write_download_zip(file_entries, fh)
+    return {
+        "path": str(target),
+        "filename": build_generated_filename(archive_label, ".zip"),
+        "media_type": "application/zip",
+    }
+
+
+def _write_download_zip(file_entries: list[dict], fileobj) -> None:
     used_names: set[str] = set()
-    with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+    with zipfile.ZipFile(fileobj, "w", zipfile.ZIP_DEFLATED) as zf:
         for entry in file_entries:
             download_name = entry["download_name"]
             subdir = str(entry.get("subdir") or "").strip().strip("/\\")
@@ -483,18 +523,6 @@ def _build_download_response(file_entries: list[dict], archive_label: str = "副
                 counter += 1
             used_names.add(target_name)
             zf.write(str(entry["path"]), target_name)
-    zip_buffer.seek(0)
-    archive_name = build_generated_filename(archive_label, ".zip")
-    if request is not None:
-        server_response = maybe_server_save_bytes_response(request, zip_buffer.getvalue(), archive_name)
-        if server_response is not None:
-            return server_response
-        zip_buffer.seek(0)
-    return StreamingResponse(
-        zip_buffer,
-        media_type="application/zip",
-        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(archive_name)}"},
-    )
 
 
 def _plan_order_draft(
@@ -1415,12 +1443,17 @@ def _rebuild_committed_merge_draft_files(
 
 
 def download_merge_draft(draft_id: int, *, file_id: int | None = None, request: Request | None = None):
+    entries, archive_label = collect_merge_draft_download(draft_id, file_id=file_id)
+    return _build_download_response(entries, archive_label=archive_label, request=request)
+
+
+def collect_merge_draft_download(draft_id: int, *, file_id: int | None = None) -> tuple[list[dict], str]:
     draft = db.get_merge_draft(draft_id)
     if not draft or draft.get("status") not in ("active", "committed"):
         raise HTTPException(404, "找不到副檔草稿")
     if draft.get("status") == "committed":
         valid_files = _rebuild_committed_merge_draft_files(draft, file_id=file_id)
-        return _build_download_response(valid_files, archive_label="已發料副檔", request=request)
+        return valid_files, "已發料副檔"
 
     order = db.get_order(int(draft["order_id"])) or {}
     po = order.get("po_number", "")
@@ -1436,10 +1469,15 @@ def download_merge_draft(draft_id: int, *, file_id: int | None = None, request: 
         for file_path in [Path(str(item.get("filepath") or ""))]
         if file_path.exists()
     ]
-    return _build_download_response(valid_files, request=request)
+    return valid_files, "副檔草稿"
 
 
 def download_selected_merge_drafts(order_ids: list[int], request: Request | None = None):
+    entries, archive_label = collect_selected_merge_drafts_download(order_ids)
+    return _build_download_response(entries, archive_label=archive_label, request=request)
+
+
+def collect_selected_merge_drafts_download(order_ids: list[int]) -> tuple[list[dict], str]:
     normalized_ids: list[int] = []
     for order_id in order_ids or []:
         try:
@@ -1469,10 +1507,15 @@ def download_selected_merge_drafts(order_ids: list[int], request: Request | None
                 "download_name": _replace_po_in_filename(item.get("filename") or file_path.name, po),
             })
 
-    return _build_download_response(file_entries, request=request)
+    return file_entries, "副檔草稿"
 
 
 def download_selected_committed_merge_drafts(order_ids: list[int], request: Request | None = None):
+    entries, archive_label = collect_selected_committed_merge_drafts_download(order_ids)
+    return _build_download_response(entries, archive_label=archive_label, request=request)
+
+
+def collect_selected_committed_merge_drafts_download(order_ids: list[int]) -> tuple[list[dict], str]:
     normalized_ids: list[int] = []
     for order_id in order_ids or []:
         try:
@@ -1519,4 +1562,4 @@ def download_selected_committed_merge_drafts(order_ids: list[int], request: Requ
     if missing_orders:
         raise HTTPException(404, "部分已發料訂單沒有可下載的副檔")
 
-    return _build_download_response(file_entries, archive_label="已發料副檔", request=request)
+    return file_entries, "已發料副檔"

@@ -269,7 +269,7 @@ class FrontendAssetTests(unittest.TestCase):
         self.assertIn("completed-order-check", schedule_module)
         self.assertIn("function getCompletedCheckedOrderIds()", schedule_module)
         self.assertIn("handleCompletedDownloadDrafts", schedule_module)
-        self.assertIn('path: "/api/schedule/completed/drafts/download"', schedule_module)
+        self.assertIn("/api/schedule/draft-download-job/completed", schedule_module)
         self.assertIn("handleCompletedGenerateDispatch", schedule_module)
         self.assertIn('path: "/api/dispatch/generate"', schedule_module)
         self.assertIn("請先勾選要下載副檔的已發料訂單", schedule_module)

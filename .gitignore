@@ -64,3 +64,6 @@ templates/*
 !templates/OPENTEXT 261028海運出貨單.xlsx
 !templates/OPENTEXT 261109請款單.xlsx
 !templates/opentext 出貨淨重.xlsx
+
+# 前端第三方套件本機副本（luckysheet 的 dist/ 不能被上面的 dist/ 規則排除）
+!static/vendor/**/dist/

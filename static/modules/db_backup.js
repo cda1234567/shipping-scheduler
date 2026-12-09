@@ -36,11 +36,36 @@ export async function refreshDbBackupPanel() {
   try {
     const overview = await apiJson("/api/system/db-backups");
     _overview = overview;
+    renderBackupWarning(overview);
     renderBackupSummary(overview);
     renderBackupList(overview.backups || []);
   } catch (error) {
     renderBackupError(error);
   }
+}
+
+// 頁首警示：最近一次自動 / 手動備份失敗就顯示，之後備份成功（last_error 清空）就隱藏
+export async function checkDbBackupWarning() {
+  try {
+    renderBackupWarning(await apiJson("/api/system/db-backups"));
+  } catch (_) {}
+}
+
+function renderBackupWarning(overview) {
+  const chip = document.getElementById("db-backup-warning-chip");
+  if (!chip) return;
+  const error = String(overview?.last_error || "").trim();
+  if (!error) {
+    chip.style.display = "none";
+    chip.textContent = "";
+    chip.title = "";
+    return;
+  }
+  const when = overview?.last_error_at ? formatDateTime(overview.last_error_at) : "";
+  const text = `資料庫備份失敗：${when ? `${when} ` : ""}${error}`;
+  chip.textContent = `⚠ ${text}`;
+  chip.title = text;
+  chip.style.display = "inline-flex";
 }
 
 function setBusy(nextBusy) {
@@ -178,6 +203,7 @@ async function handleRunBackup() {
     await refreshDbBackupPanel();
   } catch (error) {
     showToast(`建立資料庫備份失敗：${error.message}`);
+    await refreshDbBackupPanel();
   } finally {
     setBusy(false);
   }

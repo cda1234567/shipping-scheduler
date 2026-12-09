@@ -21,6 +21,7 @@ SETTING_LAST_SCHEDULED_RUN_AT = "db_backup_last_scheduled_run_at"
 SETTING_LAST_RESTORE_AT = "db_backup_last_restore_at"
 SETTING_LAST_RESTORE_FILE = "db_backup_last_restore_file"
 SETTING_LAST_ERROR = "db_backup_last_error"
+SETTING_LAST_ERROR_AT = "db_backup_last_error_at"
 
 _DEFAULT_ENABLED = True
 _DEFAULT_HOUR = 2
@@ -98,6 +99,7 @@ def get_database_backup_settings() -> dict:
     last_restore_at = db.get_setting(SETTING_LAST_RESTORE_AT)
     last_restore_file = db.get_setting(SETTING_LAST_RESTORE_FILE)
     last_error = db.get_setting(SETTING_LAST_ERROR)
+    last_error_at = db.get_setting(SETTING_LAST_ERROR_AT) if last_error else ""
 
     due_now = is_database_backup_due(
         datetime.now(),
@@ -122,6 +124,7 @@ def get_database_backup_settings() -> dict:
         "last_restore_at": last_restore_at,
         "last_restore_file": last_restore_file,
         "last_error": last_error,
+        "last_error_at": last_error_at,
         "due_now": due_now,
         "next_run_at": compute_next_database_backup_run(
             {
@@ -341,6 +344,7 @@ def _remember_backup_success(backup_info: dict) -> None:
 def _remember_backup_failure(error: Exception) -> None:
     message = str(error).strip() or "未知錯誤"
     db.set_setting(SETTING_LAST_ERROR, message)
+    db.set_setting(SETTING_LAST_ERROR_AT, datetime.now().isoformat(timespec="seconds"))
     db.log_activity("database_backup_failed", message)
 
 

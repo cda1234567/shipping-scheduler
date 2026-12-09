@@ -651,6 +651,20 @@ body.desktop-dark .st-reconcile-mapping-panel {
   font-size: 11px;
   font-weight: 700;
 }
+.app-backup-warning-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 420px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #7f1d1d;
+  color: #fecaca;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .app-readonly-chip.is-authenticated {
   background: #14532d;
   color: #bbf7d0;
