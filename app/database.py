@@ -2558,7 +2558,8 @@ def create_manual_order(data: dict) -> dict:
         insert_before_code = data.get("insert_before_code", "")
         if insert_before_code and data["code"] != insert_before_code:
             raise ValueError("插入單據的編號必須與插入位置編號相同")
-        if not insert_before_code and conn.execute("SELECT 1 FROM orders WHERE archived_at='' AND code=?", (data["code"],)).fetchone():
+        # 空編號可重複（匯入的排程列本來就沒有編號，之後由使用者在排程清單填），只檢查有填的編號
+        if not insert_before_code and data["code"] and conn.execute("SELECT 1 FROM orders WHERE archived_at='' AND code=?", (data["code"],)).fetchone():
             raise ValueError("此單據編號已存在，請使用其他編號")
         sort_order = conn.execute("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM orders").fetchone()[0]
         fields = ("code", "po_number", "model", "pcb", "order_qty", "balance_qty", "ship_date", "delivery_date", "remark")

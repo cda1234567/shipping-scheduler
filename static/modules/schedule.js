@@ -124,18 +124,94 @@ function initCreateOrderForm() {
   const error = document.getElementById("create-order-error");
   const submit = document.getElementById("btn-submit-create-order");
   const cancel = document.getElementById("btn-cancel-create-order");
+  const lookupBox = document.getElementById("create-order-lookup");
   const placement = form.elements.namedItem("placement");
   const insertCode = form.elements.namedItem("insert_before_code");
+  const field = name => form.elements.namedItem(name);
+  const pcb = field("pcb");
+  let lookupTimer = null;
+  let lookupSeq = 0;
+  let lookup = null;
+  let autoPcb = "";
   const syncPlacement = () => {
     const inserting = placement.value === "insert";
     document.getElementById("create-order-insert-field").hidden = !inserting;
     insertCode.required = inserting;
     if (!inserting) insertCode.value = "";
   };
+  const syncPcbHighlight = () => pcb.classList.toggle("create-order-missing", !!lookup && !pcb.value.trim());
+  const renderLookup = () => {
+    syncPcbHighlight();
+    if (!lookup) { lookupBox.innerHTML = ""; return; }
+    const parts = lookup.notes.map(note => `<div class="create-order-note">${esc(note)}</div>`);
+    if (lookup.pcb) parts.unshift(`<div class="create-order-info">PCB 已自動帶入（來源：${lookup.pcb_source === "site" ? "網站既有單據" : "正航 S/C"}）</div>`);
+    if (!lookup.pcb && lookup.pcb_candidates.length) {
+      const sourceText = { site: "網站", zhenghang: "正航", "site+zhenghang": "網站＋正航" };
+      parts.push(`<div class="create-order-candidates">候選：${lookup.pcb_candidates.map(item =>
+        `<button type="button" class="btn btn-secondary btn-sm" data-pcb="${esc(item.pcb)}">${esc(item.pcb)}（${esc(sourceText[item.source] || item.source)}）</button>`).join("")}</div>`);
+    }
+    const matches = lookup.zh.matches;
+    for (const match of matches) {
+      parts.push(`<div class="create-order-info">正航 S/C ${esc(match.bill_no)} PCB ${esc(match.item_no)} 數量 ${esc(match.qty)}${match.onboard_day ? ` 交期 ${esc(match.onboard_day)}` : ""}</div>`);
+    }
+    if (matches.length === 1) {
+      const qty = field("order_qty").value;
+      const delivery = field("delivery_date").value;
+      if (qty && Number(qty) !== matches[0].qty) parts.push(`<div class="create-order-note">輸入的數量 ${esc(qty)} 與正航 S/C 數量 ${esc(matches[0].qty)} 不同（不影響新增）</div>`);
+      if (delivery && matches[0].onboard_day && delivery !== matches[0].onboard_day) parts.push(`<div class="create-order-note">輸入的交期 ${esc(delivery)} 與正航 S/C 交期 ${esc(matches[0].onboard_day)} 不同（不影響新增）</div>`);
+    }
+    for (const dup of lookup.duplicates) {
+      parts.push(`<div class="create-order-note">既有單據：${esc(dup.code || "（未編號）")} 出貨日 ${esc(dup.ship_date || "")} 數量 ${esc(fmt(dup.order_qty))}</div>`);
+    }
+    lookupBox.innerHTML = parts.join("");
+  };
+  const runLookup = async () => {
+    const po = field("po_number").value.trim();
+    const model = field("model").value.trim();
+    const seq = ++lookupSeq;
+    if (!po || !model) { lookup = null; renderLookup(); return; }
+    lookupBox.innerHTML = '<div class="create-order-info">查詢中…</div>';
+    try {
+      const result = await apiJson(`/api/schedule/orders/lookup?po=${encodeURIComponent(po)}&model=${encodeURIComponent(model)}`);
+      if (seq !== lookupSeq) return;
+      lookup = result;
+      // 只覆蓋空白或上次自動帶入的 PCB，使用者自己打的不動
+      if (!pcb.value.trim() || pcb.value === autoPcb) {
+        pcb.value = result.pcb || "";
+        autoPcb = result.pcb || "";
+      }
+    } catch (err) {
+      if (seq !== lookupSeq) return;
+      lookup = { pcb: "", pcb_source: "", pcb_candidates: [], zh: { matches: [] }, duplicates: [], notes: [`自動查詢失敗：${err.message}；請自行輸入 PCB。`] };
+    }
+    renderLookup();
+  };
+  const scheduleLookup = () => {
+    clearTimeout(lookupTimer);
+    lookupTimer = setTimeout(runLookup, 400);
+  };
   placement.addEventListener("change", syncPlacement);
+  field("po_number").addEventListener("input", scheduleLookup);
+  field("model").addEventListener("input", scheduleLookup);
+  field("order_qty").addEventListener("input", renderLookup);
+  field("delivery_date").addEventListener("input", renderLookup);
+  pcb.addEventListener("input", syncPcbHighlight);
+  lookupBox.addEventListener("click", event => {
+    const button = event.target.closest("button[data-pcb]");
+    if (!button) return;
+    pcb.value = button.dataset.pcb;
+    autoPcb = "";
+    syncPcbHighlight();
+  });
   document.getElementById("btn-create-order").addEventListener("click", () => {
     form.reset();
+    clearTimeout(lookupTimer);
+    lookupSeq++;
+    lookup = null;
+    autoPcb = "";
+    document.getElementById("create-order-advanced").open = false;
     syncPlacement();
+    renderLookup();
     error.textContent = "";
     dialog.showModal();
   });
@@ -146,23 +222,22 @@ function initCreateOrderForm() {
   form.addEventListener("submit", async event => {
     event.preventDefault();
     if (submit.disabled) return;
-    const data = Object.fromEntries(new FormData(form));
-    delete data.placement;
-    data.insert_before_code = data.insert_before_code.trim();
-    for (const key of ["code", "po_number", "model", "pcb"]) {
-      data[key] = data[key].trim();
+    const raw = Object.fromEntries(new FormData(form));
+    const data = {};
+    for (const key of ["po_number", "model", "pcb"]) {
+      data[key] = raw[key].trim();
       if (!data[key]) {
-        error.textContent = "請完整填寫單據編號、訂單號碼、機種及 PCB。";
-        form.elements.namedItem(key).focus();
+        error.textContent = "請完整填寫訂單號碼、機種及 PCB。";
+        field(key).focus();
         return;
       }
     }
-    data.order_qty = Number(data.order_qty);
-    if (data.insert_before_code && data.insert_before_code !== data.code) {
-      error.textContent = "插入時，單據編號與插入位置編號必須相同。";
-      return;
-    }
-    data.balance_qty = Number(data.balance_qty);
+    data.order_qty = Number(raw.order_qty);
+    data.delivery_date = raw.delivery_date;
+    data.remark = raw.remark;
+    data.insert_before_code = raw.insert_before_code.trim();
+    // 插入時新單編號 = 插入位置編號；加到最後不填編號（之後在排程清單填）
+    if (data.insert_before_code) data.code = data.insert_before_code;
     submit.disabled = true;
     cancel.disabled = true;
     error.textContent = "";

@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import Enum
 from datetime import date
 from typing import List, Optional, Union
-from pydantic import BaseModel, Field, validator
+from pydantic import BaseModel, Field, root_validator, validator
 import math
 import re
 
@@ -123,13 +123,17 @@ class Metadata(BaseModel):
 # ── Request models ────────────────────────────────────────────────────────────
 
 class CreateOrderRequest(BaseModel):
-    code: str = Field(min_length=1, max_length=100)
+    # 使用者只需填 PO、機種、訂單數量、交期（PCB 由查詢帶入或自行輸入）；其餘欄位有預設值：
+    # - code 預設空字串：匯入的排程列本來就沒有編號，批次編號 X-X 之後由使用者在排程清單上直接填
+    # - ship_date 預設 = delivery_date：實際 250 筆訂單中 246 筆出貨日等於交期
+    # - balance_qty 預設 = order_qty：新單還沒出過貨，未交數量就是訂單數量
+    code: str = Field(default="", max_length=100)
     po_number: str = Field(min_length=1, max_length=100)
     model: str = Field(min_length=1, max_length=200)
     pcb: str = Field(min_length=1, max_length=200)
     order_qty: float = Field(gt=0, allow_inf_nan=False)
-    balance_qty: float = Field(ge=0, allow_inf_nan=False)
-    ship_date: date
+    balance_qty: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    ship_date: Optional[date] = None
     delivery_date: date
     remark: str = Field(default="", max_length=2000)
     insert_before_code: str = Field(default="", max_length=100)
@@ -147,6 +151,14 @@ class CreateOrderRequest(BaseModel):
         if value and not re.fullmatch(r"\d+-\d+", value):
             raise ValueError("插入位置必須是完整單據編號，例如 10-0")
         return value
+
+    @root_validator(skip_on_failure=True)
+    def fill_defaults(cls, values):
+        if values.get("ship_date") is None:
+            values["ship_date"] = values.get("delivery_date")
+        if values.get("balance_qty") is None:
+            values["balance_qty"] = values.get("order_qty")
+        return values
 
 
 class ReorderRequest(BaseModel):

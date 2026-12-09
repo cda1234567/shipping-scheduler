@@ -814,6 +814,13 @@ def create_order(req: CreateOrderRequest):
     return order
 
 
+@router.get("/schedule/orders/lookup")
+def lookup_order(po: str = "", model: str = ""):
+    """新增單據用：依 PO + 機種唯讀查網站與正航，帶出 PCB 候選、正航 S/C 資訊與重複單據提醒。"""
+    from ..services.order_lookup import lookup_order_defaults
+    return lookup_order_defaults(po, model)
+
+
 @router.post("/schedule/upload")
 async def upload_schedule(file: UploadFile = File(...)):
     ext = Path(file.filename or "").suffix.lower()

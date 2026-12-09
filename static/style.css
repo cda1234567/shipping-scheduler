@@ -5221,6 +5221,14 @@ body.desktop-dark .frequent-zero-usage li span {
 .create-order-wide { grid-column: 1 / -1; }
 .create-order-actions { display: flex; justify-content: flex-end; gap: 8px; }
 #create-order-error { color: #b42318; }
+.create-order-fields input.create-order-missing { border: 2px solid #d97706; background: #fffbeb; }
+#create-order-lookup { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+#create-order-lookup:empty { display: none; }
+.create-order-note { color: #9a6700; }
+.create-order-info { color: #555; }
+.create-order-candidates { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+#create-order-advanced summary { cursor: pointer; color: #555; }
+#create-order-advanced > .create-order-fields { margin-top: 8px; }
 @media (max-width: 480px) { .create-order-fields { grid-template-columns: 1fr; } }
 .order-code-placement { min-width: 0; }
 .order-insert-hint { display: block; color: #9a6700; font-size: 10px; white-space: nowrap; text-align: center; }
