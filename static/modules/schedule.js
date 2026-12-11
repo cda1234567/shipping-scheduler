@@ -1301,6 +1301,7 @@ function buildRowCard(r, resultMap, visibleShortageTotals = null) {
         <button class="btn-edit-qty" data-order-id="${r.id}" title="改數量">🔢</button>
         <button class="btn-edit-remark"data-order-id="${r.id}" title="改備註">📝</button>
         <button class="btn-cancel-order" data-order-id="${r.id}" title="取消訂單">✕</button>
+        <button class="btn-delete-order" data-order-id="${r.id}" title="刪除訂單（無法復原）">🗑</button>
       </div>
     </div>
     ${draftHtml}`;
@@ -1400,6 +1401,11 @@ function buildRowCard(r, resultMap, visibleShortageTotals = null) {
   // 取消
   div.querySelector(".btn-cancel-order").addEventListener("click", () => {
     handleCancel(r.id, r.model);
+  });
+
+  // 刪除（二次確認）
+  div.querySelector(".btn-delete-order").addEventListener("click", () => {
+    void handleDeleteOrder(r);
   });
 
   if (draft) {
@@ -2294,6 +2300,27 @@ async function handleCancel(orderId, model) {
       alert(result.message);
     } else {
       showToast("訂單已取消");
+    }
+    await refreshScheduleOnly();
+  } catch (e) { showToast("失敗：" + e.message); }
+}
+
+async function handleDeleteOrder(r) {
+  const model = String(r.model || "");
+  const summary = `${r.po_number || ""} / ${model} / ${r.order_qty ?? ""}`;
+  if (!confirm(`確定要刪除訂單 ${summary}？刪除後無法復原，此單的副檔、補料設定與決策會一併刪除`)) return;
+  const typed = prompt(`請再確認一次：輸入機種名稱「${model}」才會刪除`);
+  if (typed == null) return;
+  if (typed.trim() !== model.trim()) {
+    showToast("機種名稱不符，已取消刪除");
+    return;
+  }
+  try {
+    const result = await apiJson(`/api/schedule/orders/${r.id}`, { method: "DELETE" });
+    if (result.merged_draft_stale) {
+      alert("訂單已刪除。其他副檔需重新產生。");
+    } else {
+      showToast(result.merged_draft_rebuilt ? "訂單已刪除，其他副檔已重新產生" : "訂單已刪除");
     }
     await refreshScheduleOnly();
   } catch (e) { showToast("失敗：" + e.message); }

@@ -1469,14 +1469,14 @@ body.edit-auth-readonly #bom-upload-area {
 .btn-complete:hover { background: #22c55e; color: #fff; }
 .btn-complete:disabled { opacity: .4; cursor: not-allowed; }
 
-.btn-edit-date, .btn-edit-qty, .btn-edit-remark, .btn-cancel-order {
+.btn-edit-date, .btn-edit-qty, .btn-edit-remark, .btn-cancel-order, .btn-delete-order {
   background: none; border: 1.5px solid #e5e5ea; color: #8e8e93;
   border-radius: 6px; width: 26px; height: 26px; font-size: 12px;
   cursor: pointer; display: flex; align-items: center;
   justify-content: center; padding: 0; transition: all .15s; flex-shrink: 0;
 }
 .btn-edit-date:hover, .btn-edit-qty:hover, .btn-edit-remark:hover { border-color: #007aff; color: #007aff; }
-.btn-cancel-order:hover { border-color: #ef4444; color: #ef4444; }
+.btn-cancel-order:hover, .btn-delete-order:hover { border-color: #ef4444; color: #ef4444; }
 
 .merge-draft-panel {
   border-top: 1px solid #eef2f7;

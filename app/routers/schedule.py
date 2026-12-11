@@ -63,6 +63,7 @@ from ..services.main_event_rollback import PreciseRollbackUnavailable
 from ..services.merge_drafts import (
     rebuild_merge_drafts,
     delete_merge_draft_and_refresh,
+    delete_order_and_refresh,
     get_schedule_draft_map,
     get_committed_schedule_draft_map,
     get_draft_detail,
@@ -1178,6 +1179,28 @@ def update_order_remark(order_id: int, req: UpdateOrderRemarkRequest):
         f"訂單 {order['po_number']} ({order['model']}) 備註 {old_remark} → {req.remark}",
     )
     return {"ok": True, "remark": req.remark}
+
+
+@router.delete("/schedule/orders/{order_id}")
+@_serialized_handler
+def delete_order(order_id: int):
+    """單筆刪除訂單：只刪網站 DB，不動正航。只限未封存的待排程 / 已 merge 單。
+    這張單的副檔、補料設定、決策、替代料配置與 orders 列在同一個交易內刪除；
+    有發料 / 不良品等歷史紀錄的單不准刪（409）。刪完再重建其他 active 副檔。"""
+    order = db.get_order(order_id)
+    if not order:
+        raise HTTPException(404, "找不到此訂單")
+    if order.get("status") not in ("pending", "merged") or order.get("archived_at"):
+        raise HTTPException(409, "只能刪除未發料（待排程 / 已 merge）的訂單")
+
+    qty = order.get("order_qty")
+    qty_text = "未知" if qty is None else (f"{qty:g}" if isinstance(qty, float) else str(qty))
+    detail = f"刪除訂單 {order['po_number']} ({order['model']}) 數量 {qty_text}"
+    try:
+        result = delete_order_and_refresh(order_id, "order_deleted", detail)
+    except db.OrderDeleteBlocked as exc:
+        raise HTTPException(409, str(exc))
+    return {"ok": True, **result}
 
 
 @router.post("/schedule/orders/{order_id}/cancel")

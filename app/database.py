@@ -2857,6 +2857,61 @@ def remove_duplicate_pending_orders() -> dict:
     return {"removed": len(duplicates), "duplicates": duplicates}
 
 
+class OrderDeleteBlocked(Exception):
+    """單筆刪除訂單被擋下（狀態不符或有發料 / 不良品等歷史紀錄）。"""
+
+
+# 這些表以 order_id 參照 orders 且屬於歷史紀錄：有資料就不准刪單
+# （dispatch_sessions / st_dispatch_consumptions 是 ON DELETE CASCADE 會被連帶刪掉，
+#  dispatch_records / defective_records 沒有 CASCADE 會讓刪除失敗）
+_ORDER_DELETE_HISTORY_TABLES = (
+    ("dispatch_sessions", "發料紀錄"),
+    ("dispatch_records", "發料明細"),
+    ("st_dispatch_consumptions", "ST 庫存扣帳紀錄"),
+    ("defective_records", "不良品紀錄"),
+)
+
+
+def get_merge_draft_ids_for_order(order_id: int) -> list[int]:
+    """這張單所有副檔（不分狀態）的 id。"""
+    with get_conn() as conn:
+        rows = conn.execute("SELECT id FROM merge_drafts WHERE order_id=? ORDER BY id", (order_id,)).fetchall()
+    return [int(r["id"]) for r in rows]
+
+
+def delete_order_with_dependents(order_id: int, log_action: str, log_detail: str) -> dict:
+    """單筆刪除未發料訂單：同一個交易內刪副檔、補料設定、決策、替代料配置與 orders 本身，並寫操作日誌。
+    任何一步失敗整筆還原。回傳各表刪除筆數。"""
+    with get_conn() as conn:
+        order = conn.execute("SELECT status, archived_at FROM orders WHERE id=?", (order_id,)).fetchone()
+        if not order:
+            raise OrderDeleteBlocked("找不到此訂單")
+        if order["status"] not in ("pending", "merged") or (order["archived_at"] or ""):
+            raise OrderDeleteBlocked("只能刪除未發料（待排程 / 已 merge）的訂單")
+        for table, label in _ORDER_DELETE_HISTORY_TABLES:
+            if conn.execute(f"SELECT 1 FROM {table} WHERE order_id=? LIMIT 1", (order_id,)).fetchone():
+                raise OrderDeleteBlocked(f"此訂單有{label}，不能刪除")
+
+        counts: dict[str, int] = {}
+        counts["merge_draft_files"] = conn.execute(
+            "DELETE FROM merge_draft_files WHERE draft_id IN (SELECT id FROM merge_drafts WHERE order_id=?)",
+            (order_id,),
+        ).rowcount
+        for table in ("merge_drafts", "order_supplements", "decisions", "order_substitution_allocations"):
+            counts[table] = conn.execute(f"DELETE FROM {table} WHERE order_id=?", (order_id,)).rowcount
+        counts["orders"] = conn.execute(
+            "DELETE FROM orders WHERE id=? AND status IN ('pending','merged') AND archived_at=''",
+            (order_id,),
+        ).rowcount
+        if counts["orders"] != 1:
+            raise OrderDeleteBlocked("只能刪除未發料（待排程 / 已 merge）的訂單")
+        conn.execute(
+            "INSERT INTO activity_logs(action, detail, created_at) VALUES(?,?,?)",
+            (log_action, log_detail, _now()),
+        )
+    return counts
+
+
 def update_order(order_id: int, **fields):
     fields["updated_at"] = _now()
     sets = ", ".join(f"{k}=?" for k in fields)

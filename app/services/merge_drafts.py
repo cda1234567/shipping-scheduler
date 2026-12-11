@@ -932,6 +932,44 @@ def delete_merge_draft_and_refresh(draft_id: int):
         rebuild_merge_drafts(remaining)
 
 
+def delete_order_and_refresh(order_id: int, log_action: str, log_detail: str) -> dict:
+    """單筆刪除未發料訂單（含副檔、補料設定、決策、替代料配置），再重建其他 active 副檔。
+    DB 刪除是單一交易；副檔實體檔案在交易成功後才刪；最後才重建（避免把這張單算進去）。
+    重建失敗時訂單照樣已刪，回 merged_draft_stale。"""
+    draft_ids = db.get_merge_draft_ids_for_order(order_id)
+    file_paths = [
+        Path(str(item.get("filepath") or ""))
+        for draft_id in draft_ids
+        for item in db.get_merge_draft_files(draft_id)
+        if str(item.get("filepath") or "").strip()
+    ]
+
+    counts = db.delete_order_with_dependents(order_id, log_action, log_detail)
+
+    for path in file_paths:
+        path.unlink(missing_ok=True)
+    for draft_id in draft_ids:
+        draft_dir = MERGE_DRAFT_DIR / f"draft_{draft_id}"
+        if draft_dir.exists():
+            shutil.rmtree(draft_dir, ignore_errors=True)
+
+    merged_draft_rebuilt = False
+    merged_draft_stale = False
+    remaining = [int(item["order_id"]) for item in db.get_active_merge_drafts() if item.get("order_id") is not None]
+    if remaining:
+        try:
+            rebuild_merge_drafts(remaining)
+            merged_draft_rebuilt = True
+        except Exception as exc:
+            log.warning("刪除訂單後重新產生副檔失敗（order %s）：%s", order_id, exc)
+            merged_draft_stale = True
+    return {
+        "deleted": counts,
+        "merged_draft_rebuilt": merged_draft_rebuilt,
+        "merged_draft_stale": merged_draft_stale,
+    }
+
+
 def _build_draft_file_preview_rows(
     file_item: dict,
     decisions: dict[str, str],
