@@ -1299,6 +1299,7 @@ function buildRowCard(r, resultMap, visibleShortageTotals = null) {
       <div class="row-actions">
         <button class="btn-edit-date" data-order-id="${r.id}" title="改交期">📅</button>
         <button class="btn-edit-qty" data-order-id="${r.id}" title="改數量">🔢</button>
+        <button class="btn-edit-remark"data-order-id="${r.id}" title="改備註">📝</button>
         <button class="btn-cancel-order" data-order-id="${r.id}" title="取消訂單">✕</button>
       </div>
     </div>
@@ -1389,6 +1390,11 @@ function buildRowCard(r, resultMap, visibleShortageTotals = null) {
   // 改數量
   div.querySelector(".btn-edit-qty").addEventListener("click", () => {
     handleEditQty(r.id, r.order_qty);
+  });
+
+  // 改備註
+  div.querySelector(".btn-edit-remark").addEventListener("click", () => {
+    handleEditRemark(r.id, r.remark);
   });
 
   // 取消
@@ -2266,6 +2272,16 @@ async function handleEditQty(orderId, currentQty) {
     } else {
       showToast(result.merged_draft_rebuilt ? "數量已更新，副檔已重新產生" : "數量已更新");
     }
+    await refreshScheduleOnly();
+  } catch (e) { showToast("失敗：" + e.message); }
+}
+
+async function handleEditRemark(orderId, currentRemark) {
+  const input = prompt("請輸入新備註（留空 = 清掉備註，只改網站資料，不動正航）：", currentRemark ?? "");
+  if (input == null) return;
+  try {
+    await apiPatch(`/api/schedule/orders/${orderId}/remark`, { remark: input });
+    showToast("備註已更新");
     await refreshScheduleOnly();
   } catch (e) { showToast("失敗：" + e.message); }
 }

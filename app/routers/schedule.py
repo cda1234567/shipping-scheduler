@@ -78,7 +78,7 @@ from ..services import draft_jobs
 from ..services.server_downloads import maybe_server_save_response
 from ..snapshot_sync import refresh_snapshot_from_main
 from ..models import (
-    ReorderRequest, UpdateDeliveryRequest, UpdateOrderQtyRequest, BatchMergeRequest,
+    ReorderRequest, UpdateDeliveryRequest, UpdateOrderQtyRequest, UpdateOrderRemarkRequest, BatchMergeRequest,
     BatchDispatchRequest, DecisionRequest, RowCodeRequest, CompletedCodeRequest, UpdateModelRequest, AlertType,
     SupplementPartRequest, MoveCompletedFolderRequest, CreateOrderRequest, BatchRollbackRequest,
 )
@@ -1158,6 +1158,26 @@ def update_order_qty(order_id: int, req: UpdateOrderQtyRequest):
         "merged_draft_rebuilt": merged_draft_rebuilt,
         "merged_draft_stale": merged_draft_stale,
     }
+
+
+@router.patch("/schedule/orders/{order_id}/remark")
+@_serialized_handler
+def update_order_remark(order_id: int, req: UpdateOrderRemarkRequest):
+    """單筆改訂單備註：只改網站 DB 的 orders.remark，不動正航。已發料 / 已取消 / 已封存的單不能改。
+    備註不影響數量與庫存計算，副檔也沒有存備註副本，所以不重建副檔。"""
+    order = db.get_order(order_id)
+    if not order:
+        raise HTTPException(404, "找不到此訂單")
+    if order.get("status") not in ("pending", "merged") or order.get("archived_at"):
+        raise HTTPException(409, "只能修改未發料（待排程 / 已 merge）的訂單備註")
+
+    old_remark = order.get("remark") or ""
+    db.update_order(order_id, remark=req.remark)
+    db.log_activity(
+        "order_remark_changed",
+        f"訂單 {order['po_number']} ({order['model']}) 備註 {old_remark} → {req.remark}",
+    )
+    return {"ok": True, "remark": req.remark}
 
 
 @router.post("/schedule/orders/{order_id}/cancel")

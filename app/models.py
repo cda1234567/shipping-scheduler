@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import Enum
 from datetime import date
 from typing import List, Optional, Union
-from pydantic import BaseModel, Field, conint, root_validator, validator
+from pydantic import BaseModel, Field, StrictStr, conint, root_validator, validator
 import math
 import re
 
@@ -176,6 +176,11 @@ class UpdateDeliveryRequest(BaseModel):
 class UpdateOrderQtyRequest(BaseModel):
     # strict：小數（1.5、2.0）、字串、布林一律拒絕，只收正整數
     order_qty: conint(strict=True, gt=0)
+
+
+class UpdateOrderRemarkRequest(BaseModel):
+    # strict：只收字串（可為空字串 = 清掉備註），數字 / 布林 / null 一律拒絕；內容照原樣存，不 strip
+    remark: StrictStr = Field(max_length=2000)
 
 
 class BatchMergeRequest(BaseModel):
