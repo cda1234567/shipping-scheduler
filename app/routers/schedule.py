@@ -78,7 +78,7 @@ from ..services import draft_jobs
 from ..services.server_downloads import maybe_server_save_response
 from ..snapshot_sync import refresh_snapshot_from_main
 from ..models import (
-    ReorderRequest, UpdateDeliveryRequest, BatchMergeRequest,
+    ReorderRequest, UpdateDeliveryRequest, UpdateOrderQtyRequest, BatchMergeRequest,
     BatchDispatchRequest, DecisionRequest, RowCodeRequest, CompletedCodeRequest, UpdateModelRequest, AlertType,
     SupplementPartRequest, MoveCompletedFolderRequest, CreateOrderRequest, BatchRollbackRequest,
 )
@@ -1118,6 +1118,46 @@ def update_delivery(order_id: int, req: UpdateDeliveryRequest):
     db.update_order(order_id, delivery_date=req.delivery_date, ship_date=req.delivery_date)
     db.log_activity("delivery_changed", f"訂單 {order['po_number']} 交期 {old_date} → {req.delivery_date}")
     return {"ok": True, "alert": alert_created}
+
+
+@router.patch("/schedule/orders/{order_id}/qty")
+@_serialized_handler
+def update_order_qty(order_id: int, req: UpdateOrderQtyRequest):
+    """單筆改訂單數量：只改網站 DB 的 orders.order_qty，不動正航。已發料 / 已取消 / 已封存的單不能改。"""
+    order = db.get_order(order_id)
+    if not order:
+        raise HTTPException(404, "找不到此訂單")
+    if order.get("status") not in ("pending", "merged") or order.get("archived_at"):
+        raise HTTPException(409, "只能修改未發料（待排程 / 已 merge）的訂單數量")
+
+    old_qty = order.get("order_qty")
+    old_text = "未知" if old_qty is None else (f"{old_qty:g}" if isinstance(old_qty, float) else str(old_qty))
+    db.update_order(order_id, order_qty=req.order_qty)
+    db.log_activity(
+        "order_qty_changed",
+        f"訂單 {order['po_number']} ({order['model']}) 數量 {old_text} → {req.order_qty}",
+    )
+
+    # 有副檔：沿用既有 rebuild_merge_drafts 重新產生（所有 active 副檔共用 running stock，一起重算）；
+    # 重建失敗（例如主檔不在）時回 merged_draft_stale，讓前端提示需重新產生
+    merged_draft_rebuilt = False
+    merged_draft_stale = False
+    if db.get_active_merge_draft_for_order(order_id):
+        active_order_ids = [int(item["order_id"]) for item in db.get_active_merge_drafts()
+                            if item.get("order_id") is not None]
+        try:
+            rebuild_merge_drafts(active_order_ids)
+            merged_draft_rebuilt = True
+        except Exception as exc:
+            log.warning("改數量後重新產生副檔失敗（order %s）：%s", order_id, exc)
+            merged_draft_stale = True
+
+    return {
+        "ok": True,
+        "order_qty": req.order_qty,
+        "merged_draft_rebuilt": merged_draft_rebuilt,
+        "merged_draft_stale": merged_draft_stale,
+    }
 
 
 @router.post("/schedule/orders/{order_id}/cancel")

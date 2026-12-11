@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import Enum
 from datetime import date
 from typing import List, Optional, Union
-from pydantic import BaseModel, Field, root_validator, validator
+from pydantic import BaseModel, Field, conint, root_validator, validator
 import math
 import re
 
@@ -171,6 +171,11 @@ class UpdateDeliveryRequest(BaseModel):
     @validator("delivery_date", pre=True)
     def infer_missing_year(cls, value):
         return normalize_date_text(value)
+
+
+class UpdateOrderQtyRequest(BaseModel):
+    # strict：小數（1.5、2.0）、字串、布林一律拒絕，只收正整數
+    order_qty: conint(strict=True, gt=0)
 
 
 class BatchMergeRequest(BaseModel):

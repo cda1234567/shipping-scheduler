@@ -1298,6 +1298,7 @@ function buildRowCard(r, resultMap, visibleShortageTotals = null) {
       ${badgeHtml}
       <div class="row-actions">
         <button class="btn-edit-date" data-order-id="${r.id}" title="改交期">📅</button>
+        <button class="btn-edit-qty" data-order-id="${r.id}" title="改數量">🔢</button>
         <button class="btn-cancel-order" data-order-id="${r.id}" title="取消訂單">✕</button>
       </div>
     </div>
@@ -1383,6 +1384,11 @@ function buildRowCard(r, resultMap, visibleShortageTotals = null) {
   // 改交期
   div.querySelector(".btn-edit-date").addEventListener("click", () => {
     handleEditDelivery(r.id, r.delivery_date || r.ship_date || "");
+  });
+
+  // 改數量
+  div.querySelector(".btn-edit-qty").addEventListener("click", () => {
+    handleEditQty(r.id, r.order_qty);
   });
 
   // 取消
@@ -2240,6 +2246,25 @@ async function handleEditDelivery(orderId, currentDate) {
       alert(result.message);
     } else {
       showToast("交期已更新");
+    }
+    await refreshScheduleOnly();
+  } catch (e) { showToast("失敗：" + e.message); }
+}
+
+async function handleEditQty(orderId, currentQty) {
+  const input = prompt("請輸入新數量（正整數，只改網站資料，不動正航）：", currentQty ?? "");
+  if (input == null || !input.trim()) return;
+  const raw = input.trim();
+  if (!/^\d+$/.test(raw) || Number(raw) <= 0) {
+    showToast("數量必須是大於 0 的整數");
+    return;
+  }
+  try {
+    const result = await apiPatch(`/api/schedule/orders/${orderId}/qty`, { order_qty: Number(raw) });
+    if (result.merged_draft_stale) {
+      alert("數量已更新。此單已 merge，副檔數量需重新產生。");
+    } else {
+      showToast(result.merged_draft_rebuilt ? "數量已更新，副檔已重新產生" : "數量已更新");
     }
     await refreshScheduleOnly();
   } catch (e) { showToast("失敗：" + e.message); }
