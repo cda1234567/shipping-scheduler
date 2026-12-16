@@ -54,11 +54,14 @@ class _FakeErpCursor:
         elif "ordBillSub" in s and "QtyRemain" in s:
             if self.state.get("po_offline"):
                 raise erp_stock.ErpUnavailable("ERP offline (test)")
-            wanted = {str(p).strip().upper() for p in (params or ())}
+            assert "s.PreInDate >= %s" in s, s
+            cutoff, *part_params = params
+            wanted = {str(p).strip().upper() for p in part_params}
             self.rows = [
-                (bill_no, row_no, prod_id, qty_remain)
-                for bill_no, row_no, prod_id, qty_remain, bill_status, endacase in self.state["open_pos"]
+                (bill_no, row_no, prod_id, qty_remain, pre_in_date)
+                for bill_no, row_no, prod_id, qty_remain, bill_status, endacase, pre_in_date in self.state["open_pos"]
                 if bill_status == 0 and endacase == 0 and qty_remain > 0
+                and pre_in_date is not None and int(pre_in_date) >= int(cutoff)
                 and str(prod_id).strip().upper() in wanted
             ]
         else:
@@ -100,7 +103,7 @@ class PendingOnOrderOffsetBase(unittest.TestCase):
                 # 12-5 在 12/06 調撥完成（讓 settle_date 自動偵測為 2026-12-06）
                 (20261206, "CUTOFF-PART", "001", "015", 100.0),
             ],
-            # (bill_no, row_no, prod_id, qty_remain, bill_status, endacase_date)
+            # (bill_no, row_no, prod_id, qty_remain, bill_status, endacase_date, pre_in_date)
             "open_pos": [],
             "po_offline": False,
         }
@@ -181,8 +184,10 @@ class PendingOnOrderOffsetBase(unittest.TestCase):
         )
 
     def add_open_po(self, bill_no: str, row_no: int, prod_id: str, qty_remain: float,
-                    *, bill_status: int = 0, endacase: int = 0):
-        self.erp_state["open_pos"].append((bill_no, row_no, prod_id, float(qty_remain), bill_status, endacase))
+                    *, bill_status: int = 0, endacase: int = 0, pre_in_date: int | None = 20261226):
+        self.erp_state["open_pos"].append(
+            (bill_no, row_no, prod_id, float(qty_remain), bill_status, endacase, pre_in_date)
+        )
 
     def add_po_alloc(self, bill_no: str, row_no: int, part: str, order_id: int, qty: float,
                      kind: str = "order", target_db: str | None = None):
@@ -399,6 +404,66 @@ class Andy1216ScenarioTests(PendingOnOrderOffsetBase):
                          (2000, 2000, 0))
         self.assertEqual(row["shortage"], 3000)
         self.assertEqual(row["pending_offsets"][0]["kind"], "unassigned")
+
+    def test_overdue_pre_in_date_excluded_and_within_cutoff_offsets(self):
+        # 2026-12-16 減 90 天 = 2026-09-17（20260917）；早於此日或 0 / 空的舊髒資料（不論指定或未指定）都不得抵扣也不出現在 pending_offsets
+        self.assertEqual(low_stock.on_order_cutoff_yyyymmdd(NOW.date()), 20260917)
+
+        # EC-10032A：只有 2006 年未結行（含未指定 + 指定給 12-10）、PreInDate=0、PreInDate=None、cutoff 前一日 → 全部排除、抵 0
+        self.consume(10, "EC-10032A", 10000)
+        self.st["EC-10032A"] = 0
+        self.site_moq["EC-10032A"] = 10000
+        self.add_open_po("20060503003", 13, "EC-10032A", 10000, pre_in_date=20060503)
+        self.add_open_po("PO-20060503099", 1, "EC-10032A", 10000, pre_in_date=20060503)
+        self.add_po_alloc("PO-20060503099", 1, "EC-10032A", 10, 10000, kind="order")
+        self.add_open_po("PO-ZERO-DATE", 1, "EC-10032A", 5000, pre_in_date=0)
+        self.add_open_po("PO-NULL-DATE", 1, "EC-10032A", 5000, pre_in_date=None)
+        self.add_open_po("PO-BEFORE-CUTOFF", 1, "EC-10032A", 5000, pre_in_date=20260916)
+
+        # EC-20023A：同時有 2006 舊髒資料與 cutoff 內的在途行 → 只用 cutoff 內的抵，2006 行不出現在 pending_offsets
+        self.consume(10, "EC-20023A", 10000)
+        self.st["EC-20023A"] = 0
+        self.site_moq["EC-20023A"] = 1000
+        self.add_open_po("20060503003", 2, "EC-20023A", 10000, pre_in_date=20060503)
+        self.add_open_po("PO-20260917001", 1, "EC-20023A", 3000, pre_in_date=20260917)  # 剛好在 cutoff 當日
+        self.add_open_po("PO-20261215002", 1, "EC-20023A", 4000, pre_in_date=20261220)  # 在 cutoff 內
+        self.add_po_alloc("PO-20261215002", 1, "EC-20023A", 10, 4000, kind="order")
+
+        self.set_group_1222([("EC-10032A", 10000), ("EC-20023A", 2000)])
+
+        _, parts = self.run_list([22])
+
+        # SQL 確認帶有 cutoff 參數 20260917
+        po_sqls = [(sql, p) for sql, p in self.erp_state["sql"] if "ordBillSub" in sql and "QtyRemain" in sql]
+        self.assertTrue(po_sqls)
+        self.assertEqual(po_sqls[-1][1][0], 20260917)
+
+        r1 = parts["EC-10032A"]
+        self.assertEqual((r1["pending_transfer"], r1["pending_offset_on_order"], r1["pending_transfer_effective"]),
+                         (10000, 0, 10000))
+        self.assertEqual(r1["pending_offsets"], [])
+        self.assertEqual((r1["shortage"], r1["suggested_qty"]), (20000, 20000))
+
+        r2 = parts["EC-20023A"]
+        self.assertEqual((r2["pending_transfer"], r2["pending_offset_on_order"], r2["pending_transfer_effective"]),
+                         (10000, 7000, 3000))
+        self.assertEqual(r2["pending_offsets"], [
+            {"batch": "12-10", "order_id": 10, "bill_no": "PO-20261215002", "row_no": 1, "qty": 4000.0, "kind": "assigned"},
+            {"batch": "12-10", "order_id": 0, "bill_no": "PO-20260917001", "row_no": 1, "qty": 3000.0, "kind": "unassigned"},
+        ])
+        self.assertFalse(any(o["bill_no"] == "20060503003" for o in r2["pending_offsets"]))
+        # 缺 = 需求 2000 + 有效待調撥 3000 - ST 0 = 5000
+        self.assertEqual((r2["shortage"], r2["suggested_qty"]), (5000, 5000))
+
+        # prepare_groups / shortage_snapshot 同步排除 2006 舊髒資料
+        lines = sp.prepare_groups([{"supplier_id": "S1", "lines": [
+            {"part_number": "EC-10032A", "qty": 20000, "price": 1, "pre_in_date": "2026-12-26"},
+            {"part_number": "EC-20023A", "qty": 5000, "price": 1, "pre_in_date": "2026-12-26"},
+        ]}], [22])[0]["lines"]
+        self.assertEqual(lines[0]["shortage_snapshot"]["pending_offset_on_order"], 0)
+        self.assertEqual(lines[0]["shortage_snapshot"]["pending_transfer_effective"], 10000)
+        self.assertEqual(lines[1]["shortage_snapshot"]["pending_offset_on_order"], 7000)
+        self.assertEqual(lines[1]["shortage_snapshot"]["pending_transfer_effective"], 3000)
 
     def test_frontend_pending_tip_and_snapshot_use_effective_and_1216_tooltip(self):
         script = r"""

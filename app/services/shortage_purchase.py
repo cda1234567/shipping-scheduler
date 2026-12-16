@@ -256,9 +256,11 @@ def _query_open_po_lines_for_pending(
     parts: List[str],
     conversions: Dict[str, str],
     sources: Dict[str, List[str]],
+    today: Optional[date] = None,
 ) -> Tuple[Optional[Dict[str, List[Dict[str, Any]]]], str]:
-    """向正航唯讀查未結在途採購明細（ordBillSub Flag=4 QtyRemain>0，排除已結案表頭）。
+    """向正航唯讀查未結在途採購明細（ordBillSub Flag=4 QtyRemain>0，排除已結案表頭與逾期舊髒資料）。
 
+    預交日下限沿用 low_stock.on_order_cutoff_yyyymmdd（今天 − 在途逾期排除天數，含 PreInDate=0／空皆排除）。
     回傳 ({最終料號: [{"bill_no", "row_no", "part", "qty_remain"}, ...]}, warning)。
     正航查詢失敗時回傳 (None, warning)，呼叫端退回把可抵在途當 0（= 舊算法）。
     """
@@ -273,18 +275,21 @@ def _query_open_po_lines_for_pending(
     })
     by_part: Dict[str, List[Dict[str, Any]]] = {}
     try:
+        cutoff = low_stock.on_order_cutoff_yyyymmdd(today or local_now().date())
         with low_stock._erp_session() as conn:
             cur = conn.cursor()
             for batch in _chunks(raw_parts):
                 cur.execute(
-                    "SELECT s.BillNO, s.RowNO, s.ProdID, s.QtyRemain "
+                    "SELECT s.BillNO, s.RowNO, s.ProdID, s.QtyRemain, s.PreInDate "
                     "FROM ordBillSub s WITH (NOLOCK) "
                     "JOIN ordBillMain m WITH (NOLOCK) ON m.Flag = 4 AND m.BillNO = s.BillNO "
                     "WHERE s.Flag = 4 AND m.BillStatus = 0 AND m.EndacaseDate = 0 "
-                    f"AND s.QtyRemain > 0 AND s.ProdID IN {_marks(len(batch))}",
-                    tuple(batch),
+                    f"AND s.QtyRemain > 0 AND s.PreInDate >= %s AND s.ProdID IN {_marks(len(batch))}",
+                    (cutoff, *batch),
                 )
-                for bill_no, row_no, prod_id, qty_remain in cur.fetchall():
+                for bill_no, row_no, prod_id, qty_remain, pre_in_date in cur.fetchall():
+                    if not low_stock.is_on_order_pre_in_valid(pre_in_date, cutoff):
+                        continue
                     bill = erp_purchase._text(bill_no)
                     rno = int(row_no or 0)
                     part = part_conversion.resolve(erp_purchase._text(prod_id), conversions)
@@ -484,6 +489,7 @@ def _compute_pending_with_offsets(
     keys: List[str],
     conversions: Dict[str, str],
     sources: Dict[str, List[str]],
+    today: Optional[date] = None,
 ) -> Dict[str, Any]:
     """計算待調撥與在途抵扣（供 build_shortage_list 與 _allocation_context 共用，確保清單與開單一致）。"""
     pending_result = st_pending_transfer.compute(order_ids, conversions, include_batches=True)
@@ -503,7 +509,9 @@ def _compute_pending_with_offsets(
             "warnings": warnings,
         }
 
-    open_lines_by_part, erp_warn = _query_open_po_lines_for_pending(pending_keys, conversions, sources)
+    open_lines_by_part, erp_warn = _query_open_po_lines_for_pending(
+        pending_keys, conversions, sources, today=today
+    )
     if erp_warn:
         warnings.append(erp_warn)
     if open_lines_by_part is None:
@@ -551,13 +559,14 @@ def _allocation_context(order_ids: List[int]) -> Dict[str, Dict[str, Any]]:
     """依勾選的訂單重建每個料號的需求 / 有效待調撥 / ST / 缺 / MOQ / 建議量（與缺料清單同一套算法）。"""
     from ..routers import dispatch as dispatch_router  # 延遲載入避免循環相依
 
+    today = local_now().date()
     groups = dispatch_router.build_dispatch_groups(order_ids, {})
     st_stock, _ = _st_stock_for(order_ids)
     mapping = part_conversion.active_map()
     sources = part_conversion.sources_by_target(mapping)
     aggregated = _aggregate(groups, mapping)
     purchasable = [k for k in aggregated if not erp_purchase.customer_supplied_reason(k)]
-    pending_pack = _compute_pending_with_offsets(order_ids, purchasable, mapping, sources)
+    pending_pack = _compute_pending_with_offsets(order_ids, purchasable, mapping, sources, today=today)
     pending = pending_pack["pending_result"]["parts"]
     offsets_by_part = pending_pack["offsets"]
     moq_info = moq_service.lookup_moq(purchasable)
@@ -998,7 +1007,7 @@ def build_shortage_list(order_ids: List[int]) -> Dict[str, Any]:
     lookups = _erp_lookups(sorted(set(keys) | set(process_extra)), today)
     overrides = db.get_part_purchase_categories(keys)
     moq_info = moq_service.lookup_moq(keys)
-    pending_pack = _compute_pending_with_offsets(order_ids, keys, conversions, sources)
+    pending_pack = _compute_pending_with_offsets(order_ids, keys, conversions, sources, today=today)
     pending_result = pending_pack["pending_result"]
     pending_parts = pending_result["parts"]
     offsets_by_part = pending_pack["offsets"]

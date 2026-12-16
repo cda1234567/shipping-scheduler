@@ -599,6 +599,26 @@ def _query_part_info(
     return info
 
 
+def on_order_cutoff_yyyymmdd(
+    today: Optional[date] = None, max_overdue_days: Optional[float] = None
+) -> int:
+    """在途預交日下限（YYYYMMDD 整數）：PreInDate 早於「今天 - 逾期排除天數」（含 0／空）視為舊髒資料不計。"""
+    if today is None:
+        today = local_now().date()
+    if max_overdue_days is None:
+        max_overdue_days = get_config()["on_order_max_overdue_days"]
+    return _yyyymmdd(today - timedelta(days=int(max_overdue_days)))
+
+
+def is_on_order_pre_in_valid(pre_in_date: Any, cutoff: int) -> bool:
+    """判斷單筆在途明細的 PreInDate（YYYYMMDD）是否通過逾期下限（>= cutoff；0／空／無效皆排除）。"""
+    try:
+        val = int(pre_in_date or 0)
+    except (TypeError, ValueError):
+        return False
+    return val >= int(cutoff)
+
+
 def _query_on_order(
     conn, parts: List[str], today: Optional[date] = None, max_overdue_days: Optional[float] = None
 ) -> Dict[str, Tuple[float, str]]:
@@ -608,11 +628,7 @@ def _query_on_order(
     PreInDate 早於「今天 - 逾期排除天數」（含 0）的視為舊髒資料不計。
     每列未結量 = 訂購量 - 已進貨量（comProdRec → QM → IM → 採購明細，不限倉）；> 0 才計入。
     """
-    if today is None:
-        today = local_now().date()
-    if max_overdue_days is None:
-        max_overdue_days = get_config()["on_order_max_overdue_days"]
-    cutoff = _yyyymmdd(today - timedelta(days=int(max_overdue_days)))
+    cutoff = on_order_cutoff_yyyymmdd(today, max_overdue_days)
     result: Dict[str, Tuple[float, str]] = {}
     earliest: Dict[str, int] = {}
     cur = conn.cursor()
