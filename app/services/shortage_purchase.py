@@ -1,7 +1,11 @@
 """缺料採購：寫入主檔 / 生成發料單之後，列出哪些料要買，勾選後依供應商各開一張正航採購單。
 
-流程：選訂單 → build_shortage_list（彙整需求、加待調撥、扣 ST 現有（在途僅供參考、不扣除）、解析供應商 / 單價 / 預計進貨日）
-缺 = max(0, 需求 + 待調撥 − ST)，再套 MOQ（建議量 = ceil(缺 / MOQ) × MOQ，多出來的標「MOQ 進位」，不另列多買）。待調撥見 st_pending_transfer（截止批次之後網站已扣、正航還沒調撥的量）。
+流程：選訂單 → build_shortage_list（彙整需求、加有效待調撥、扣 ST 現有（需求本身不扣在途，在途僅用於抵扣前批待調撥）、解析供應商 / 單價 / 預計進貨日）
+有效待調撥（12/16 Andy）：待調撥依 allocate_batches 拆成各批次後，逐批先抵該批指定在途（erp_po_line_allocations 裡 order_id>0 且屬於該批的分配），
+再抵共用的未指定在途（ordBillSub Flag=4 QtyRemain − 該行所有 order_id>0 分配量；同一筆在途不重複抵兩批，分配給非待調撥批次的量保留不拿來抵）。
+料還沒到的前批不算佔用 ST；正航查不到時可抵在途當 0（退回舊算法）並附警告。
+缺 = max(0, 需求 + 有效待調撥 − ST)，再套 MOQ（建議量 = ceil(缺 / MOQ) × MOQ，多出來的標「MOQ 進位」，不另列多買）。
+待調撥原始量見 st_pending_transfer（截止批次之後網站已扣、正航還沒調撥的量）。
 → 使用者勾選 → erp_purchase.preview_many 預覽 → create_many 逐張寫入（每張獨立 transaction）。
 
 預計進貨日（以「最早出貨日的訂單」為準）：
@@ -25,7 +29,7 @@ import calendar
 import logging
 import re
 from datetime import date, datetime, timedelta
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from .. import database as db
 from . import erp_purchase, erp_stock, low_stock, moq as moq_service, part_conversion, po_duplicates, postprocess, st_pending_transfer, tw_holidays
@@ -98,7 +102,7 @@ def classify_part(part_number: str, description: str = "") -> str:
 #
 # v2026.11.11.2 起採購量只會分到以下幾類（不再有 order_id=0 的 extra 列）：
 #   order            勾選訂單的剩餘需求（ST 先抵）
-#   pending_transfer 補前批待調撥（截止批次之後已發料、ST 不夠的部分；= 缺料公式裡「待調撥 − ST」）
+#   pending_transfer 補前批待調撥（截止批次之後已發料、扣除替前批買還在途的量後 ST 不夠的部分；= 有效待調撥 − ST）
 #   moq_round        MOQ 進位（建議量 − 缺；只在缺 > 0 時才會有）
 #   user_over        使用者改量多買（超過 MOQ 調整後建議量的部分；只有畫面上改過數量才允許）
 ALLOC_KIND_LABELS = {
@@ -129,7 +133,7 @@ def _alloc_state(
 ) -> Dict[str, Any]:
     """分配的起始狀態：ST 先依出貨日抵各訂單需求，剩下的是本次要買的。
 
-    st 為 ST 有效庫存（負數視為 0），pending 為待調撥：ST 先保留給待調撥，
+    st 為 ST 有效庫存（負數視為 0），pending 為有效待調撥：ST 先保留給有效待調撥，
     不夠的部分（pending − max(ST, 0)）就是「補前批待調撥」；moq_room 為可記成 MOQ 進位的量。
     """
     merged: Dict[Any, Dict[str, Any]] = {}
@@ -238,36 +242,358 @@ def _st_stock_for(order_ids: List[int]) -> Tuple[Dict[str, float], Dict[str, flo
     return st_stock, added
 
 
+def _empty_pending_offset(pending_raw: float) -> Dict[str, Any]:
+    raw = max(0.0, float(pending_raw or 0.0))
+    return {
+        "raw": _qty_clean(raw),
+        "offset": 0.0,
+        "effective": _qty_clean(raw),
+        "offsets": [],
+    }
+
+
+def _query_open_po_lines_for_pending(
+    parts: List[str],
+    conversions: Dict[str, str],
+    sources: Dict[str, List[str]],
+) -> Tuple[Optional[Dict[str, List[Dict[str, Any]]]], str]:
+    """向正航唯讀查未結在途採購明細（ordBillSub Flag=4 QtyRemain>0，排除已結案表頭）。
+
+    回傳 ({最終料號: [{"bill_no", "row_no", "part", "qty_remain"}, ...]}, warning)。
+    正航查詢失敗時回傳 (None, warning)，呼叫端退回把可抵在途當 0（= 舊算法）。
+    """
+    target_set = {str(p or "").strip().upper() for p in parts if str(p or "").strip()}
+    if not target_set:
+        return {}, ""
+    raw_parts = sorted({
+        str(p or "").strip().upper()
+        for key in target_set
+        for p in (key, *sources.get(key, []))
+        if str(p or "").strip()
+    })
+    by_part: Dict[str, List[Dict[str, Any]]] = {}
+    try:
+        with low_stock._erp_session() as conn:
+            cur = conn.cursor()
+            for batch in _chunks(raw_parts):
+                cur.execute(
+                    "SELECT s.BillNO, s.RowNO, s.ProdID, s.QtyRemain "
+                    "FROM ordBillSub s WITH (NOLOCK) "
+                    "JOIN ordBillMain m WITH (NOLOCK) ON m.Flag = 4 AND m.BillNO = s.BillNO "
+                    "WHERE s.Flag = 4 AND m.BillStatus = 0 AND m.EndacaseDate = 0 "
+                    f"AND s.QtyRemain > 0 AND s.ProdID IN {_marks(len(batch))}",
+                    tuple(batch),
+                )
+                for bill_no, row_no, prod_id, qty_remain in cur.fetchall():
+                    bill = erp_purchase._text(bill_no)
+                    rno = int(row_no or 0)
+                    part = part_conversion.resolve(erp_purchase._text(prod_id), conversions)
+                    rem = max(0.0, float(qty_remain or 0.0))
+                    if bill and rno > 0 and part in target_set and rem > 1e-9:
+                        by_part.setdefault(part, []).append({
+                            "bill_no": bill,
+                            "row_no": rno,
+                            "part": part,
+                            "qty_remain": rem,
+                        })
+    except Exception as exc:
+        logger.warning("缺料採購：查詢正航未結採購單失敗，待調撥不扣在途：%s", type(exc).__name__)
+        return None, (
+            f"待調撥在途抵扣：正航未結採購單查詢失敗，待調撥未扣在途（已退回舊算法；"
+            f"{erp_purchase._safe_message(exc)}）"
+        )
+    for lines in by_part.values():
+        lines.sort(key=lambda ln: (ln["bill_no"].upper(), ln["row_no"]))
+    return by_part, ""
+
+
+def _load_po_line_positive_allocations(
+    bill_nos: Iterable[str],
+    conversions: Dict[str, str],
+    target_db: str,
+) -> Dict[Tuple[str, int, str], List[Tuple[int, float]]]:
+    """讀取本機 erp_po_line_allocations 中 order_id > 0 的分配（同 target_db、料號轉換後）。
+
+    回傳 {(BILL_NO大寫, row_no, 最終料號): [(order_id, 分配量), ...]}（同 order_id 合併加總）。
+    """
+    bills_upper = sorted({str(b or "").strip().upper() for b in bill_nos if str(b or "").strip()})
+    if not bills_upper or not target_db:
+        return {}
+    agg: Dict[Tuple[str, int, str, int], float] = {}
+    with db.get_conn() as conn:
+        for i in range(0, len(bills_upper), 500):
+            chunk = bills_upper[i:i + 500]
+            marks = ",".join("?" * len(chunk))
+            rows = conn.execute(
+                f"SELECT bill_no, row_no, part_number, order_id, qty "
+                f"FROM erp_po_line_allocations "
+                f"WHERE UPPER(TRIM(target_db)) = UPPER(?) "
+                f"AND UPPER(TRIM(bill_no)) IN ({marks}) "
+                f"AND order_id > 0 AND qty > 0",
+                [target_db, *chunk],
+            ).fetchall()
+            for r in rows:
+                bill = str(r["bill_no"] or "").strip().upper()
+                row_no = int(r["row_no"] or 0)
+                part = part_conversion.resolve(str(r["part_number"] or ""), conversions)
+                oid = int(r["order_id"] or 0)
+                qty = float(r["qty"] or 0.0)
+                if bill and row_no > 0 and part and oid > 0 and qty > 1e-9:
+                    key = (bill, row_no, part, oid)
+                    agg[key] = agg.get(key, 0.0) + qty
+    out: Dict[Tuple[str, int, str], List[Tuple[int, float]]] = {}
+    for (bill, row_no, part, oid), qty in sorted(agg.items()):
+        out.setdefault((bill, row_no, part), []).append((oid, qty))
+    return out
+
+
+def offset_pending_batches_with_on_order(
+    pending_raw: float,
+    batch_entries: List[Dict[str, Any]],
+    open_po_lines: List[Dict[str, Any]],
+    pos_allocs_by_line: Dict[Tuple[str, int], List[Tuple[int, float]]],
+) -> Dict[str, Any]:
+    """純函式：以正航未結在途採購明細扣抵各待調撥批次，回傳有效待調撥與抵扣明細。
+
+    規則（12/16 Andy）：
+    - 逐行建立可抵量：
+      * 指定量：erp_po_line_allocations 裡 order_id > 0 且屬於某待調撥批次的 order → 只能抵那一批，
+        量 = min(分配量, 該行 QtyRemain 剩餘)。
+      * 未指定量：max(0, 該行 QtyRemain − 該行所有 order_id > 0 分配量)。order_id = 0（manual、
+        pending_transfer 等）與完全沒有網站分配的正航採購單都算未指定；分配給非待調撥批次 order
+        （含本次勾選 / 未發料）的量保留給它們，不拿來抵。
+    - 依批次順序：每批先用指定量抵，再用共用的未指定量抵（同一筆在途不能重複抵兩批）。
+    """
+    raw = max(0.0, float(pending_raw or 0.0))
+    if raw <= 1e-9 or not batch_entries or not open_po_lines:
+        return _empty_pending_offset(raw)
+
+    order_to_batch_idx: Dict[int, int] = {}
+    for idx, be in enumerate(batch_entries):
+        for oid in be.get("order_ids") or []:
+            oid_int = int(oid or 0)
+            if oid_int > 0:
+                order_to_batch_idx[oid_int] = idx
+
+    assigned_by_batch: Dict[int, List[Dict[str, Any]]] = {}
+    unassigned_pool: List[Dict[str, Any]] = []
+    line_assigned_rem: Dict[Tuple[str, int], float] = {}
+
+    sorted_lines = sorted(
+        open_po_lines,
+        key=lambda ln: (str(ln.get("bill_no") or "").strip().upper(), int(ln.get("row_no") or 0)),
+    )
+    for ln in sorted_lines:
+        bill_no = str(ln.get("bill_no") or "").strip()
+        row_no = int(ln.get("row_no") or 0)
+        qty_rem = max(0.0, float(ln.get("qty_remain") or 0.0))
+        if not bill_no or row_no <= 0 or qty_rem <= 1e-9:
+            continue
+        lkey = (bill_no.upper(), row_no)
+        pos_allocs = pos_allocs_by_line.get(lkey) or []
+        total_pos = sum(max(0.0, float(q or 0.0)) for _oid, q in pos_allocs)
+        unassigned = max(0.0, qty_rem - total_pos)
+        if unassigned > 1e-9:
+            unassigned_pool.append({
+                "bill_no": bill_no,
+                "row_no": row_no,
+                "rem": unassigned,
+            })
+        # 同一行「指定 + 未指定」合計永不超過 QtyRemain
+        line_assigned_rem[lkey] = max(0.0, qty_rem - unassigned)
+        for oid, alloc_qty in pos_allocs:
+            oid_int = int(oid or 0)
+            aq = max(0.0, float(alloc_qty or 0.0))
+            if oid_int <= 0 or aq <= 1e-9:
+                continue
+            bidx = order_to_batch_idx.get(oid_int)
+            if bidx is None:
+                continue
+            assigned_by_batch.setdefault(bidx, []).append({
+                "lkey": lkey,
+                "bill_no": bill_no,
+                "row_no": row_no,
+                "order_id": oid_int,
+                "qty": aq,
+            })
+
+    offsets: List[Dict[str, Any]] = []
+    total_offset = 0.0
+    total_effective = 0.0
+
+    for idx, be in enumerate(batch_entries):
+        batch_code = str(be.get("code") or "")
+        batch_rem = max(0.0, float(be.get("pending") or 0.0))
+        if batch_rem <= 1e-9:
+            continue
+
+        for entry in assigned_by_batch.get(idx) or []:
+            if batch_rem <= 1e-9:
+                break
+            lrem = line_assigned_rem.get(entry["lkey"], 0.0)
+            if lrem <= 1e-9:
+                continue
+            take = min(batch_rem, entry["qty"], lrem)
+            if take <= 1e-9:
+                continue
+            line_assigned_rem[entry["lkey"]] = max(0.0, lrem - take)
+            batch_rem = max(0.0, batch_rem - take)
+            total_offset += take
+            offsets.append({
+                "batch": batch_code,
+                "order_id": entry["order_id"],
+                "bill_no": entry["bill_no"],
+                "row_no": entry["row_no"],
+                "qty": _qty_clean(take),
+                "kind": "assigned",
+            })
+
+        for pool_entry in unassigned_pool:
+            if batch_rem <= 1e-9:
+                break
+            prem = pool_entry["rem"]
+            if prem <= 1e-9:
+                continue
+            take = min(batch_rem, prem)
+            if take <= 1e-9:
+                continue
+            pool_entry["rem"] = max(0.0, prem - take)
+            batch_rem = max(0.0, batch_rem - take)
+            total_offset += take
+            offsets.append({
+                "batch": batch_code,
+                "order_id": 0,
+                "bill_no": pool_entry["bill_no"],
+                "row_no": pool_entry["row_no"],
+                "qty": _qty_clean(take),
+                "kind": "unassigned",
+            })
+
+        total_effective += batch_rem
+
+    return {
+        "raw": _qty_clean(raw),
+        "offset": _qty_clean(total_offset),
+        "effective": _qty_clean(total_effective),
+        "offsets": offsets,
+    }
+
+
+def _compute_pending_with_offsets(
+    order_ids: List[int],
+    keys: List[str],
+    conversions: Dict[str, str],
+    sources: Dict[str, List[str]],
+) -> Dict[str, Any]:
+    """計算待調撥與在途抵扣（供 build_shortage_list 與 _allocation_context 共用，確保清單與開單一致）。"""
+    pending_result = st_pending_transfer.compute(order_ids, conversions, include_batches=True)
+    pending_parts = pending_result["parts"]
+    batches_by_part = pending_result.get("batches_by_part") or {}
+    warnings = list(pending_result["warnings"])
+
+    pending_keys = [
+        k for k in keys
+        if float((pending_parts.get(k) or {}).get("pending") or 0.0) > 1e-9
+    ]
+    offsets_by_part: Dict[str, Dict[str, Any]] = {}
+    if not pending_keys:
+        return {
+            "pending_result": pending_result,
+            "offsets": offsets_by_part,
+            "warnings": warnings,
+        }
+
+    open_lines_by_part, erp_warn = _query_open_po_lines_for_pending(pending_keys, conversions, sources)
+    if erp_warn:
+        warnings.append(erp_warn)
+    if open_lines_by_part is None:
+        for k in pending_keys:
+            raw = float((pending_parts.get(k) or {}).get("pending") or 0.0)
+            offsets_by_part[k] = _empty_pending_offset(raw)
+        return {
+            "pending_result": pending_result,
+            "offsets": offsets_by_part,
+            "warnings": warnings,
+        }
+
+    all_bill_nos = {
+        ln["bill_no"]
+        for lines in open_lines_by_part.values()
+        for ln in lines
+        if ln.get("bill_no")
+    }
+    erp_db = str(erp_stock.get_settings().get("database") or st_pending_transfer.PROD_TARGET).strip()
+    pos_allocs = _load_po_line_positive_allocations(all_bill_nos, conversions, erp_db)
+
+    for k in pending_keys:
+        raw = float((pending_parts.get(k) or {}).get("pending") or 0.0)
+        part_lines = open_lines_by_part.get(k) or []
+        part_pos_allocs = {
+            (bill, row_no): allocs
+            for (bill, row_no, p), allocs in pos_allocs.items()
+            if p == k
+        }
+        offsets_by_part[k] = offset_pending_batches_with_on_order(
+            raw,
+            batches_by_part.get(k) or [],
+            part_lines,
+            part_pos_allocs,
+        )
+
+    return {
+        "pending_result": pending_result,
+        "offsets": offsets_by_part,
+        "warnings": warnings,
+    }
+
+
 def _allocation_context(order_ids: List[int]) -> Dict[str, Dict[str, Any]]:
-    """依勾選的訂單重建每個料號的需求 / 待調撥 / ST / 缺 / MOQ / 建議量（與缺料清單同一套算法）。"""
+    """依勾選的訂單重建每個料號的需求 / 有效待調撥 / ST / 缺 / MOQ / 建議量（與缺料清單同一套算法）。"""
     from ..routers import dispatch as dispatch_router  # 延遲載入避免循環相依
 
     groups = dispatch_router.build_dispatch_groups(order_ids, {})
     st_stock, _ = _st_stock_for(order_ids)
     mapping = part_conversion.active_map()
     sources = part_conversion.sources_by_target(mapping)
-    pending = st_pending_transfer.compute(order_ids, mapping)["parts"]
     aggregated = _aggregate(groups, mapping)
-    moq_info = moq_service.lookup_moq([k for k in aggregated if not erp_purchase.customer_supplied_reason(k)])
+    purchasable = [k for k in aggregated if not erp_purchase.customer_supplied_reason(k)]
+    pending_pack = _compute_pending_with_offsets(order_ids, purchasable, mapping, sources)
+    pending = pending_pack["pending_result"]["parts"]
+    offsets_by_part = pending_pack["offsets"]
+    moq_info = moq_service.lookup_moq(purchasable)
     out: Dict[str, Dict[str, Any]] = {}
     for key, entry in aggregated.items():
         st = part_conversion.effective_stock(key, st_stock, sources)[0]
-        pend = float(pending.get(key, {}).get("pending", 0.0))
-        shortage = float(summarize_requested_supply(entry["need"] + pend, st)["purchase_needed_qty"])
+        pend_raw = float(pending.get(key, {}).get("pending", 0.0))
+        off = offsets_by_part.get(key) or _empty_pending_offset(pend_raw)
+        pend_eff = off["effective"]
+        shortage = float(summarize_requested_supply(entry["need"] + pend_eff, st)["purchase_needed_qty"])
         info = moq_info.get(key)
         fields = moq_service.moq_fields(shortage, info, (info or {}).get("moq") or 0)
         out[key] = {
-            "st": st, "pending": pend, "orders": entry["orders"], "need": entry["need"],
-            "shortage": shortage, **fields,
+            "st": st,
+            "pending": pend_eff,
+            "pending_raw": pend_raw,
+            "pending_offset_on_order": off["offset"],
+            "pending_transfer_effective": pend_eff,
+            "orders": entry["orders"],
+            "need": entry["need"],
+            "shortage": shortage,
+            **fields,
         }
     return out
 
 
 def _snapshot(ctx: Dict[str, Any], qty: float, qty_edited: bool, over: Dict[str, Any]) -> Dict[str, Any]:
     """開單當下每顆料的計算依據（存進 erp_purchase_orders.lines_json）。"""
+    pend_raw = ctx.get("pending_raw", ctx["pending"])
+    pend_eff = ctx.get("pending_transfer_effective", ctx["pending"])
+    pend_off = ctx.get("pending_offset_on_order", 0.0)
     return {
         "need": _qty_clean(ctx["need"]),
-        "pending_transfer": _qty_clean(ctx["pending"]),
+        "pending_transfer": _qty_clean(pend_raw),
+        "pending_offset_on_order": _qty_clean(pend_off),
+        "pending_transfer_effective": _qty_clean(pend_eff),
         "st": _qty_clean(ctx["st"]),
         "shortage": _qty_clean(ctx["shortage"]),
         "need_qty": ctx["need_qty"],
@@ -672,8 +998,10 @@ def build_shortage_list(order_ids: List[int]) -> Dict[str, Any]:
     lookups = _erp_lookups(sorted(set(keys) | set(process_extra)), today)
     overrides = db.get_part_purchase_categories(keys)
     moq_info = moq_service.lookup_moq(keys)
-    pending_result = st_pending_transfer.compute(order_ids, conversions)
+    pending_pack = _compute_pending_with_offsets(order_ids, keys, conversions, sources)
+    pending_result = pending_pack["pending_result"]
     pending_parts = pending_result["parts"]
+    offsets_by_part = pending_pack["offsets"]
 
     parts_out: List[Dict[str, Any]] = []
     for key in keys:
@@ -689,10 +1017,13 @@ def build_shortage_list(order_ids: List[int]) -> Dict[str, Any]:
         # 轉換料：B 的有效庫存 = B + 併入的 A（A 可為負），與 A→B 之後 A 的需求一併計算
         st, st_own, merged_from = part_conversion.effective_stock(key, st_stock, sources)
         open_qty, open_date = lookups["on_order"].get(key, (0.0, ""))
-        # 待調撥：截止批次之後網站已扣、正航還沒 001→015 調撥的量（超轉只顯示，不影響缺料）
+        # 待調撥：截止批次之後網站已扣、正航還沒 001→015 調撥的量（超轉只顯示，不影響缺料）；
+        # 有效待調撥再扣除替前批買、還在途的量（12/16 Andy），料還沒到的批次不算佔用 ST
         pend = pending_parts.get(key) or st_pending_transfer.net_pending(0, 0)
-        # 缺 = max(0, 需求 + 待調撥 − ST)；ST 已加回勾選訂單同步後網站已扣的量；在途僅供參考，不扣除
-        shortage = float(summarize_requested_supply(entry["need"] + pend["pending"], st)["purchase_needed_qty"])
+        off = offsets_by_part.get(key) or _empty_pending_offset(pend["pending"])
+        pend_effective = off["effective"]
+        # 缺 = max(0, 需求 + 有效待調撥 − ST)；ST 已加回勾選訂單同步後網站已扣的量；需求本身不扣在途（R-E11）
+        shortage = float(summarize_requested_supply(entry["need"] + pend_effective, st)["purchase_needed_qty"])
 
         ship = parse_ship_date(entry["earliest"]["ship_date"])
         raw_dates = {c: pre_in_date_for(c, ship) if ship else None for c in CATEGORY_LABELS}
@@ -729,6 +1060,9 @@ def build_shortage_list(order_ids: List[int]) -> Dict[str, Any]:
             "st_added_back": sum(st_added.get(p, 0.0) for p in [key, *sources.get(key, [])]),
             "merged_from": merged_from,
             "pending_transfer": pend["pending"],
+            "pending_offset_on_order": off["offset"],
+            "pending_transfer_effective": pend_effective,
+            "pending_offsets": off["offsets"],
             "pending_deducted": pend["deducted"],
             "pending_transferred": pend["transferred"],
             "over_transfer": pend["over"],
@@ -739,7 +1073,7 @@ def build_shortage_list(order_ids: List[int]) -> Dict[str, Any]:
             **qty_fields,
             **over,
             "allocations": allocate_purchase_to_orders(
-                entry["orders"], st, suggested, pend["pending"], suggested - qty_fields["need_qty"]
+                entry["orders"], st, suggested, pend_effective, suggested - qty_fields["need_qty"]
             ),
             "price": float(last.get("price") or 0),
             "last_bill_no": last.get("bill_no", ""),
@@ -764,7 +1098,7 @@ def build_shortage_list(order_ids: List[int]) -> Dict[str, Any]:
     _already_ordered(parts_out)
 
     orders = [o for o in (db.get_order(int(i)) for i in dict.fromkeys(order_ids)) if o]
-    warnings = list(lookups["warnings"]) + list(pending_result["warnings"])
+    warnings = list(lookups["warnings"]) + list(pending_pack["warnings"])
     if not parts_out:
         warnings.append("選取的訂單沒有補料 / 缺料內容")
     return {

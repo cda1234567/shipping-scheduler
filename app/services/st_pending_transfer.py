@@ -360,9 +360,73 @@ def net_pending(deducted: float, transferred: float) -> Dict[str, float]:
     }
 
 
-def compute(exclude_order_ids: Iterable[int] = (), conversions: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+def _split_pending_batches(
+    after: List[Dict[str, Any]],
+    exclude: set[int],
+    loaded_at: str,
+    settle: date,
+    raw_transfers: Dict[str, float],
+    conversions: Dict[str, str],
+    parts: Dict[str, Dict[str, float]],
+) -> Dict[str, List[Dict[str, Any]]]:
+    """依 allocate_batches 批次順序拆出每料號的各待調撥批次明細。
+
+    回傳 {最終料號: [{"key", "code", "order_ids", "pending"}, ...]}。
+    """
+    from . import erp_purchase as ep
+
+    after_with_deductions: List[Dict[str, Any]] = []
+    for b in after:
+        active_ids = [int(i) for i in b["order_ids"] if int(i) not in exclude]
+        after_with_deductions.append({
+            **b,
+            "active_order_ids": active_ids,
+            "deductions": _consumptions(active_ids, loaded_at),
+        })
+    after_keys = {b["key"] for b in after_with_deductions}
+    website = [
+        {**rec, "_in_source": int(rec.get("move_date") or 0) > _yyyymmdd(settle)}
+        for rec in db.successful_erp_transfers(PROD_TARGET)
+        if rec.get("batch_key") in after_keys
+    ]
+
+    def _to_part_map(allocated: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+        by_part: Dict[str, List[Dict[str, Any]]] = {}
+        for ab in allocated:
+            for row in ab.get("rows") or []:
+                pend = float(row.get("pending") or 0.0)
+                if pend <= 1e-9:
+                    continue
+                by_part.setdefault(row["part"], []).append({
+                    "key": ab["key"],
+                    "code": ab["code"],
+                    "order_ids": list(ab.get("active_order_ids") or []),
+                    "pending": pend,
+                })
+        return by_part
+
+    allocated = allocate_batches(after_with_deductions, raw_transfers, website, conversions)
+    by_part = _to_part_map(allocated)
+    # 若網站紀錄造成與 compute() 總待調撥不一致，退回純 FIFO（與 compute 淨量一致）
+    if website and any(
+        abs(sum(x["pending"] for x in by_part.get(p, [])) - float(info.get("pending") or 0.0)) > 1e-6
+        for p, info in parts.items()
+        if float(info.get("pending") or 0.0) > 1e-9 and not ep.customer_supplied_reason(p)
+    ):
+        allocated = allocate_batches(after_with_deductions, raw_transfers, [], conversions)
+        by_part = _to_part_map(allocated)
+    return by_part
+
+
+def compute(
+    exclude_order_ids: Iterable[int] = (),
+    conversions: Optional[Dict[str, str]] = None,
+    *,
+    include_batches: bool = False,
+) -> Dict[str, Any]:
     """回傳 {"parts": {最終料號: net_pending(...)}, "info": {...}, "warnings": [...]}。
 
+    include_batches=True 時（僅缺料採購使用）另附 "batches_by_part"，不影響既有呼叫端（含低庫存）。
     失敗時 parts 為空（= 待調撥 0，跟舊版一樣）並附警告，不影響缺料清單產生。
     """
     conversions = part_conversion.active_map() if conversions is None else conversions
@@ -371,6 +435,8 @@ def compute(exclude_order_ids: Iterable[int] = (), conversions: Optional[Dict[st
                             "cutoff_source_text": "", "settle_date": "", "settle_source": "",
                             "transfer_after": "", "batches": [], "order_count": 0, "st_loaded_at": "", "warnings": []}
     result: Dict[str, Any] = {"parts": {}, "info": info, "warnings": []}
+    if include_batches:
+        result["batches_by_part"] = {}
     batches = list_batches()
     cut = effective_cutoff(batches)
     cutoff = cut["batch"]
@@ -426,6 +492,10 @@ def compute(exclude_order_ids: Iterable[int] = (), conversions: Optional[Dict[st
         transfers[key] = transfers.get(key, 0.0) + qty
     for key in set(deducted) | set(transfers):
         result["parts"][key] = net_pending(deducted.get(key, 0.0), transfers.get(key, 0.0))
+    if include_batches:
+        result["batches_by_part"] = _split_pending_batches(
+            after, exclude, loaded_at, settle, raw_transfers, conversions, result["parts"],
+        )
     return result
 
 

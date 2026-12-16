@@ -150,6 +150,9 @@ function toRow(p) {
     supplierSource: p.supplier_source,
     need: p.need,
     pending: p.pending_transfer || 0,
+    pendingEffective: p.pending_transfer_effective ?? (p.pending_transfer || 0),
+    pendingOffsetOnOrder: p.pending_offset_on_order || 0,
+    pendingOffsets: p.pending_offsets || [],
     pendingDeducted: p.pending_deducted || 0,
     pendingTransferred: p.pending_transferred || 0,
     overTransfer: p.over_transfer || 0,
@@ -436,9 +439,25 @@ async function loadTaxDefaults() {
 }
 
 export function pendingTip(r) {
-  if (!r.pendingDeducted && !r.pendingTransferred) return "截止批次之後沒有網站扣量 / 正航調撥";
+  const note = "已扣替前批買、還在途的量（12/16 Andy）";
+  if (!r.pendingDeducted && !r.pendingTransferred) return `截止批次之後沒有網站扣量 / 正航調撥\n${note}`;
   const lines = [`截止批次之後網站已扣 ${fmtQty(r.pendingDeducted)}`, `正航已調撥 001→015 ${fmtQty(r.pendingTransferred)}`];
-  lines.push(r.overTransfer > 0 ? `超轉 ${fmtQty(r.overTransfer)}（只供參考，待調撥當 0）` : `待調撥 ${fmtQty(r.pending)}`);
+  if (r.overTransfer > 0) {
+    lines.push(`超轉 ${fmtQty(r.overTransfer)}（只供參考，待調撥當 0）`);
+  } else {
+    const eff = r.pendingEffective ?? r.pending;
+    const offset = Number(r.pendingOffsetOnOrder) || 0;
+    if (offset > 0) {
+      lines.push(`原始待調撥 ${fmtQty(r.pending)}，已扣在途 ${fmtQty(offset)}，有效待調撥 ${fmtQty(eff)}`);
+      for (const o of (r.pendingOffsets || [])) {
+        const kindLabel = o.kind === "assigned" ? "指定" : "未指定";
+        lines.push(`　${o.batch}：${o.bill_no}#${o.row_no} ×${fmtQty(o.qty)}（${kindLabel}）`);
+      }
+    } else {
+      lines.push(`有效待調撥 ${fmtQty(eff)}`);
+    }
+    lines.push(note);
+  }
   return lines.join("\n");
 }
 
@@ -465,7 +484,7 @@ function rowHtml(r) {
     <td><input type="text" data-act="supplier" class="mono" value="${esc(r.supplierId)}" autocomplete="off" ${r.doneBill ? "disabled" : ""}>
       <div class="erp-po-hint">${esc(r.supplierName)} ${esc(SOURCE_LABELS[r.supplierSource] || "")}</div></td>
     <td class="num">${fmtQty(r.need)}</td>
-    <td class="num" title="${esc(pendingTip(r))}">${fmtQty(r.pending)}${r.overTransfer > 0 ? `<div class="erp-po-hint shortage-po-adjusted shortage-po-over">超轉 ${fmtQty(r.overTransfer)}</div>` : ""}</td>
+    <td class="num" title="${esc(pendingTip(r))}">${fmtQty(r.pendingEffective ?? r.pending)}${r.pendingOffsetOnOrder > 0 ? `<div class="erp-po-hint">原 ${fmtQty(r.pending)} − 在途 ${fmtQty(r.pendingOffsetOnOrder)}</div>` : ""}${r.overTransfer > 0 ? `<div class="erp-po-hint shortage-po-adjusted shortage-po-over">超轉 ${fmtQty(r.overTransfer)}</div>` : ""}</td>
     <td class="num">${fmtQty(r.st)}${r.mergedFrom.length ? `<div class="erp-po-hint" title="轉換料：B 有效庫存 = B + A">含 ${r.mergedFrom.map(m => `${esc(m.part)} ${fmtQty(m.stock)}`).join("、")}</div>` : ""}</td>
     <td class="num">${fmtQty(r.onOrder)}</td>
     <td class="num ${r.needsPurchase ? "shortage-po-short" : ""}">${fmtQty(r.shortage)}</td>
@@ -512,8 +531,8 @@ function renderGroups() {
         </select> <span class="erp-po-hint">${esc(groupTaxHint(sid))}</span></label>` : ""}
       </div>
       <div class="erp-po-table-wrap"><table class="erp-po-table shortage-po-table">
-        <thead><tr><th></th><th>料號</th><th>品名</th><th>類別</th><th>供應商</th><th class="num">需求</th><th class="num" title="截止批次之後網站已扣 ST、正航還沒調撥到庚霖的量（扣量 − 調撥量）；調撥比扣量多時顯示「超轉」，只供參考">待調撥</th><th class="num">ST 現有</th>
-          <th class="num" title="僅供參考，不從缺料量扣除（缺 = 需求 + 待調撥 − ST）">在途（僅參考）</th><th class="num">缺</th><th>數量</th><th>單價</th><th title="自動 = 依該供應商此料號最近一張正航採購單">幣別</th><th>預計進貨日</th><th>來源訂單</th></tr></thead>
+        <thead><tr><th></th><th>料號</th><th>品名</th><th>類別</th><th>供應商</th><th class="num">需求</th><th class="num" title="截止批次之後網站已扣 ST、正航還沒調撥到庚霖的有效量；已扣替前批買、還在途的量（12/16 Andy）；調撥比扣量多時顯示「超轉」，只供參考">待調撥</th><th class="num">ST 現有</th>
+          <th class="num" title="僅供參考，需求本身不從缺料量扣除（缺 = 需求 + 有效待調撥 − ST）">在途（僅參考）</th><th class="num">缺</th><th>數量</th><th>單價</th><th title="自動 = 依該供應商此料號最近一張正航採購單">幣別</th><th>預計進貨日</th><th>來源訂單</th></tr></thead>
         <tbody>${list.map(rowHtml).join("")}</tbody>
       </table></div>
     </div>`;
@@ -757,7 +776,11 @@ function invalidatePreview() {
 /** 預覽 / 開單：伺服器存的每行計算依據（需求、待調撥、ST、缺、MOQ、建議量、最後數量、多買原因）。 */
 export function snapshotText(s) {
   if (!s) return "";
-  const base = `需求 ${fmtQty(s.need)}，待調撥 ${fmtQty(s.pending_transfer)}，ST ${fmtQty(s.st)}，缺 ${fmtQty(s.shortage)}，` +
+  const pending = s.pending_transfer_effective ?? s.pending_transfer;
+  const offsetNote = Number(s.pending_offset_on_order) > 0
+    ? `（原 ${fmtQty(s.pending_transfer)}，已扣在途 ${fmtQty(s.pending_offset_on_order)}）`
+    : "";
+  const base = `需求 ${fmtQty(s.need)}，待調撥 ${fmtQty(pending)}${offsetNote}，ST ${fmtQty(s.st)}，缺 ${fmtQty(s.shortage)}，` +
     `MOQ ${s.moq ? fmtQty(s.moq) : "無"}，建議 ${fmtQty(s.suggested_qty)}，採購 ${fmtQty(s.qty)}`;
   const over = [];
   if (s.moq_round_qty > 0) over.push(`MOQ 進位多買 ${fmtQty(s.moq_round_qty)}`);
@@ -781,7 +804,7 @@ function cardHtml(r) {
       <tbody>${r.lines.map(l => `<tr><td class="mono">${esc(l.part_number)}</td><td>${esc(l.product_name)}</td>
         <td class="num">${fmtQty(l.qty)}</td><td class="num">${fmtQty(l.price)}</td><td class="num">${fmtQty(l.amount)}</td>
         <td>${esc(l.pre_in_date)}</td></tr>
-        <tr class="shortage-po-alloc"><td colspan="6" class="erp-po-hint">${esc(allocationText(l.allocations))}${l.shortage_snapshot ? `<br>${esc(snapshotText(l.shortage_snapshot))}` : ""}</td></tr>`).join("")}</tbody></table>
+        <tr class="shortage-po-alloc"><td colspan="6" class="erp-po-hint" title="補前批待調撥以有效待調撥計算，已扣替前批買、還在途的量（12/16 Andy）">${esc(allocationText(l.allocations))}${l.shortage_snapshot ? `<br>${esc(snapshotText(l.shortage_snapshot))}` : ""}</td></tr>`).join("")}</tbody></table>
     <div class="erp-po-totals">${r.currency && r.currency !== "NTD" ? `${esc(r.currency)} ` : ""}未稅 <strong>${fmtQty(r.totals.sum_amount)}</strong>　稅額 <strong>${fmtQty(r.totals.sum_tax)}</strong>　合計 <strong>${fmtQty(r.totals.total)}</strong></div>
   </div>`;
 }
