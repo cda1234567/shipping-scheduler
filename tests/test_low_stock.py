@@ -1160,7 +1160,7 @@ class PriorityGlTests(DbCase):
 
     def test_oc_10823b_recent_three_bills_listed(self):
         # 線上情境：015 近 90 天 Flag 331 3 張（2026-09-03 ×2、2026-10-13），共 1,600；撐不到預交日 → 仍列入
-        self.on_order = {"OC-10823B": (6000.0, "2027-01-04")}
+        self.on_order = {"OC-10823B": (6000.0, self.eta)}
         gl_recent = dict(self.gl_usage, **{"OC-10823B": (1600.0, 3)})
         with patch.object(ls, "_query_gl_usage", self._windowed(self.gl_usage, gl_recent)):
             self.assertTrue(ls.refresh_priority_parts()["ok"])
