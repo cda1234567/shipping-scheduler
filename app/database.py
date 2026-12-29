@@ -452,6 +452,7 @@ CREATE TABLE IF NOT EXISTS merge_drafts (
     supplements_json  TEXT    NOT NULL DEFAULT '{}',
     shortages_json    TEXT    NOT NULL DEFAULT '[]',
     is_sample          INTEGER NOT NULL DEFAULT 0,
+    pending_file_plans_json TEXT NOT NULL DEFAULT '',
     created_at        TEXT    NOT NULL DEFAULT '',
     updated_at        TEXT    NOT NULL DEFAULT '',
     committed_at      TEXT    NOT NULL DEFAULT '',
@@ -957,6 +958,8 @@ def init_db():
             conn.execute("ALTER TABLE merge_drafts ADD COLUMN main_file_mtime_ns TEXT NOT NULL DEFAULT ''")
         if draft_cols and "is_sample" not in draft_cols:
             conn.execute("ALTER TABLE merge_drafts ADD COLUMN is_sample INTEGER NOT NULL DEFAULT 0")
+        if draft_cols and "pending_file_plans_json" not in draft_cols:
+            conn.execute("ALTER TABLE merge_drafts ADD COLUMN pending_file_plans_json TEXT NOT NULL DEFAULT ''")
         draft_file_cols = [r[1] for r in conn.execute("PRAGMA table_info(merge_draft_files)").fetchall()]
         if draft_file_cols and "effective_components_json" not in draft_file_cols:
             conn.execute("ALTER TABLE merge_draft_files ADD COLUMN effective_components_json TEXT NOT NULL DEFAULT '[]'")
@@ -1071,12 +1074,10 @@ def resolve_managed_path(
             candidate = fallback_dir / candidate_name
             if candidate.exists():
                 return str(candidate)
-            if recursive and fallback_dir.exists():
-                try:
-                    nested_candidate = next(fallback_dir.rglob(candidate_name))
-                except StopIteration:
-                    nested_candidate = None
-                if nested_candidate and nested_candidate.exists():
+            if recursive:
+                # 只認同一個上層資料夾（draft_{id}）：不同單可能有同名副檔，不能指到別張單的檔。
+                nested_candidate = fallback_dir / PureWindowsPath(normalized).parent.name / candidate_name
+                if nested_candidate.exists():
                     return str(nested_candidate)
 
     return normalized
@@ -3975,9 +3976,14 @@ def set_merge_draft_sample_flags(order_ids: list[int], sample_order_ids: set[int
     return updated
 
 
-def replace_merge_draft_files(draft_id: int, files: list[dict]):
+def replace_merge_draft_files(draft_id: int, files: list[dict], pending_file_plans: list[dict] | None = None):
+    """整批換掉副檔檔案列。pending_file_plans 有值 = 實體 Excel 還沒產生（filepath 留空），下載時才照它產生。"""
     now = _now()
     with get_conn() as conn:
+        conn.execute(
+            "UPDATE merge_drafts SET pending_file_plans_json=? WHERE id=?",
+            (_json_dumps(pending_file_plans) if pending_file_plans else "", draft_id),
+        )
         conn.execute("DELETE FROM merge_draft_files WHERE draft_id=?", (draft_id,))
         for item in files or []:
             conn.execute(
@@ -4001,6 +4007,24 @@ def replace_merge_draft_files(draft_id: int, files: list[dict]):
                     now,
                 ),
             )
+
+
+def get_pending_merge_draft_file_plans(draft_id: int) -> list[dict]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT pending_file_plans_json FROM merge_drafts WHERE id=?", (draft_id,)).fetchone()
+    return _json_loads(row["pending_file_plans_json"], []) if row else []
+
+
+def finish_pending_merge_draft_files(draft_id: int, written: list[dict]) -> None:
+    """延後的實體 Excel 產生完：補上檔名與路徑（檔案列 id 不變，畫面上的 file_id 仍有效）。"""
+    now = _now()
+    with get_conn() as conn:
+        for item in written:
+            conn.execute(
+                "UPDATE merge_draft_files SET filename=?, filepath=?, updated_at=? WHERE draft_id=? AND bom_file_id=?",
+                (item["filename"], item["filepath"], now, draft_id, item["bom_file_id"]),
+            )
+        conn.execute("UPDATE merge_drafts SET pending_file_plans_json='' WHERE id=?", (draft_id,))
 
 
 def get_merge_draft(draft_id: int) -> dict | None:
@@ -4120,6 +4144,7 @@ def get_active_merge_drafts(order_ids: list[int] | None = None) -> list[dict]:
 
     results = [dict(row) for row in rows]
     for item in results:
+        item.pop("pending_file_plans_json", None)
         item["decisions"] = _json_loads(item.get("decisions_json", ""), {})
         item["supplements"] = _json_loads(item.get("supplements_json", ""), {})
         item["shortages"] = _json_loads(item.get("shortages_json", ""), [])

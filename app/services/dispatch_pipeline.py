@@ -1257,7 +1257,8 @@ def commit_dispatch_plan(
             if item.get("order_id") is not None
         ])
         if remaining_active_orders:
-            rebuild_merge_drafts(remaining_active_orders)
+            # 只更新其他單的計算結果；副檔 Excel 等下載時才產生（逐檔重算公式很慢）。
+            rebuild_merge_drafts(remaining_active_orders, write_files=False, sync_bom_files=False)
 
     snapshot_refresher(plan.main_path)
     return DispatchCommitResult(plan=plan, results=results, committed_draft_ids=committed_draft_ids)

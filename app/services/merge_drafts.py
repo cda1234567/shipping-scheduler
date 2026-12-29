@@ -5,9 +5,12 @@ import logging
 import re
 import shutil
 import tempfile
+import threading
 import time
+import uuid
 import zipfile
 from datetime import datetime, timedelta
+from functools import wraps
 from pathlib import Path
 from urllib.parse import quote
 
@@ -391,7 +394,9 @@ def _ensure_editable_bom_for_draft(bom: dict, *, sync_components: bool = True) -
 
 def _cleanup_draft_files(draft_id: int):
     for item in db.get_merge_draft_files(draft_id):
-        Path(str(item.get("filepath") or "")).unlink(missing_ok=True)
+        filepath = str(item.get("filepath") or "")
+        if filepath:
+            Path(filepath).unlink(missing_ok=True)
     draft_dir = MERGE_DRAFT_DIR / f"draft_{draft_id}"
     if draft_dir.exists():
         shutil.rmtree(draft_dir, ignore_errors=True)
@@ -505,6 +510,15 @@ def build_download_file(file_entries: list[dict], archive_label: str, dest_dir: 
         "filename": build_generated_filename(archive_label, ".zip"),
         "media_type": "application/zip",
     }
+
+
+def build_draft_download_file(collect, dest_dir: Path) -> dict:
+    """待發料副檔的背景下載。第一次 collect 慢慢產生檔案，期間不擋寫主檔；第二次在鎖內確認都還是
+    最新的並立刻打包，避免產生到一半有人寫主檔、檔案被清掉而下載失敗。"""
+    collect()
+    with _DRAFT_FILES_LOCK:
+        entries, archive_label = collect()
+        return build_download_file(entries, archive_label, dest_dir)
 
 
 def _write_download_zip(file_entries: list[dict], fileobj) -> None:
@@ -739,14 +753,17 @@ def _write_draft_files(draft_id: int, file_plans: list[dict], *, root_dir: Path 
     written: list[dict] = []
 
     for index, plan in enumerate(file_plans, start=1):
-        bom = db.get_bom_file(plan["bom_file_id"])
-        if not bom:
-            continue
-        bom = _ensure_editable_bom_for_draft(bom, sync_components=False)
+        if plan.get("source_snapshot"):
+            source_path = _pending_source_dir(draft_id) / plan["source_snapshot"]
+        else:
+            bom = db.get_bom_file(plan["bom_file_id"])
+            if not bom:
+                continue
+            bom = _ensure_editable_bom_for_draft(bom, sync_components=False)
 
-        source_path = Path(str(bom.get("filepath") or ""))
-        if not source_path.exists():
-            continue
+            source_path = Path(str(bom.get("filepath") or ""))
+            if not source_path.exists():
+                continue
 
         display_name = _build_draft_display_filename(plan, source_path)
         internal_name = f"{index:02d}_{display_name}"
@@ -787,6 +804,73 @@ def _write_draft_files(draft_id: int, file_plans: list[dict], *, root_dir: Path 
     return written
 
 
+# 重建副檔與「下載時才產生」共用：從讀主檔計算到登記結果一次做完，較舊的計算不會蓋掉較新的。
+# 取鎖順序固定「主檔寫入鎖 → 這把鎖」；拿著這把鎖時不可以再去寫主檔。
+_DRAFT_FILES_LOCK = threading.RLock()
+
+
+def _serialized_draft_files(func):
+    @wraps(func)
+    def wrapped(*args, **kwargs):
+        with _DRAFT_FILES_LOCK:
+            return func(*args, **kwargs)
+    return wrapped
+
+
+def _pending_source_dir(draft_id: int) -> Path:
+    return MERGE_DRAFT_DIR / f"draft_{draft_id}" / "source"
+
+
+@_serialized_draft_files
+def _defer_draft_files(draft_id: int, file_plans: list[dict]) -> None:
+    """只登記最新計算結果、不產生 Excel；舊檔一併刪掉，避免之後下載到舊數字。
+
+    來源 BOM 複製一份留著，之後 BOM 被改、覆蓋或刪除，產出的副檔仍與登記當下一致。
+    """
+    _cleanup_draft_files(draft_id)
+    rows: list[dict] = []
+    pending: list[dict] = []
+    for plan in file_plans:
+        bom = db.get_bom_file(plan["bom_file_id"])
+        if not bom:
+            continue
+        bom = _ensure_editable_bom_for_draft(bom, sync_components=False)
+        source_path = Path(str(bom.get("filepath") or ""))
+        if not source_path.is_file():
+            continue
+        # 檔名每次不同：還原舊資料庫備份後，舊的登記不會誤用後來的 BOM 副本。
+        snapshot = _pending_source_dir(draft_id) / f"{uuid.uuid4().hex}{source_path.suffix.lower()}"
+        snapshot.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source_path, snapshot)
+        rows.append({**plan, "filename": _build_draft_display_filename(plan, source_path), "filepath": ""})
+        pending.append({
+            **{key: value for key, value in plan.items() if key != "effective_components"},
+            "source_snapshot": snapshot.name,
+        })
+    db.replace_merge_draft_files(draft_id, rows, pending)
+
+
+def _get_ready_draft_files(draft_id: int) -> list[dict]:
+    """下載用：Excel 還沒產生就先照登記的計算結果產生，再回傳檔案列。"""
+    def ready(files: list[dict]) -> bool:
+        return all(item.get("filepath") and Path(item["filepath"]).is_file() for item in files)
+
+    files = db.get_merge_draft_files(draft_id)
+    if ready(files):
+        return files
+    with _DRAFT_FILES_LOCK:
+        file_plans = db.get_pending_merge_draft_file_plans(draft_id)
+        if file_plans and all((_pending_source_dir(draft_id) / plan["source_snapshot"]).is_file() for plan in file_plans):
+            db.finish_pending_merge_draft_files(draft_id, _write_draft_files(draft_id, file_plans))
+        elif not ready(db.get_merge_draft_files(draft_id)):
+            # 還原舊資料庫備份後，登記的檔案可能已不在：待發料的單依目前主檔與 BOM 重新計算並產生。
+            draft = db.get_merge_draft(draft_id) or {}
+            if draft.get("status") == "active":
+                rebuild_merge_drafts([int(draft["order_id"])])
+        return [item for item in db.get_merge_draft_files(draft_id) if item.get("filepath")]
+
+
+@_serialized_draft_files
 def rebuild_merge_drafts(
     order_ids: list[int],
     overrides: dict[int, dict] | None = None,
@@ -910,12 +994,13 @@ def rebuild_merge_drafts(
             written = _write_draft_files(int(refreshed["id"]), plan["file_plans"])
             db.replace_merge_draft_files(int(refreshed["id"]), written)
         else:
-            # 即時預覽與「寫主檔」只需要最新計算結果；副檔實體 Excel
-            # 留到使用者明確按儲存／下載時再產生，避免每次輸入都重開整批 BOM。
-            written = db.get_merge_draft_files(int(refreshed["id"]))
+            # 「寫主檔」只需要最新計算結果；副檔實體 Excel 留到使用者
+            # 按儲存／下載時再產生，避免每次都重開並重算整批 BOM。
+            _defer_draft_files(int(refreshed["id"]), plan["file_plans"])
         refreshed_ids.add(int(refreshed["id"]))
-        log.info("[rebuild_merge_drafts] draft %d (order %d) done in %.1fs, %d files available",
-                 draft_id, int(draft["order_id"]), time.monotonic() - td0, len(written))
+        log.info("[rebuild_merge_drafts] draft %d (order %d) done in %.1fs, %d files %s",
+                 draft_id, int(draft["order_id"]), time.monotonic() - td0, len(plan["file_plans"]),
+                 "written" if write_files else "deferred")
 
     log.info("[rebuild_merge_drafts] total %.1fs for %d drafts", time.monotonic() - t0, len(refreshed_ids))
     return [draft for draft in db.get_active_merge_drafts() if int(draft["id"]) in refreshed_ids]
@@ -1435,8 +1520,14 @@ def _rebuild_committed_merge_draft_files(
             bom_file_id = str(file_item.get("bom_file_id") or "").strip()
             bom = db.get_bom_file(bom_file_id) if bom_file_id else None
             if not bom:
+                if not file_item.get("filepath"):
+                    # 寫主檔時沒有產生 Excel、BOM 之後又被刪：用當時留下的 BOM 副本產生。
+                    file_item = next(
+                        (item for item in _get_ready_draft_files(draft_id) if item["id"] == file_item["id"]),
+                        file_item,
+                    )
                 existing_path = Path(str(file_item.get("filepath") or ""))
-                if existing_path.exists():
+                if existing_path.is_file():
                     fallback_entries.append({
                         "path": existing_path,
                         "download_name": _replace_po_in_filename(file_item.get("filename") or existing_path.name, order.get("po_number", "")),
@@ -1495,7 +1586,7 @@ def collect_merge_draft_download(draft_id: int, *, file_id: int | None = None) -
 
     order = db.get_order(int(draft["order_id"])) or {}
     po = order.get("po_number", "")
-    files = db.get_merge_draft_files(draft_id)
+    files = _get_ready_draft_files(draft_id)
     if file_id is not None:
         files = [f for f in files if int(f.get("id", -1)) == file_id]
     valid_files = [
@@ -1535,7 +1626,7 @@ def collect_selected_merge_drafts_download(order_ids: list[int]) -> tuple[list[d
     for order_id in normalized_ids:
         order = db.get_order(order_id) or {}
         po = order.get("po_number", "")
-        draft_files = db.get_merge_draft_files(int(draft_id_map[order_id]))
+        draft_files = _get_ready_draft_files(int(draft_id_map[order_id]))
         for item in draft_files:
             file_path = Path(str(item.get("filepath") or ""))
             if not file_path.exists():

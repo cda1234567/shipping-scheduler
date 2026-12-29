@@ -46,6 +46,10 @@
 - v12.09.7：儲存 / 下載副檔改背景 job（修 524）；資料庫備份失敗頁首紅字警示；Luckysheet 2.1.13 與 SortableJS 1.15.2 改用本機 `static/vendor/`（不再連 jsdelivr）。
 - v12.09.8：只更新 AGENTS.md / HANDOVER.md。
 
+- v12.29.1：伺服器加裝 lxml，主檔存檔約快三成。
+- v12.29.2：寫主檔後，其他待發料單只更新計算結果，副檔 Excel 延後到下載時才產生。計畫存 `merge_drafts.pending_file_plans_json`、BOM 副本在 `merge_drafts/draft_{id}/source/`，未產生的檔案列 `filepath` 是空字串。
+  **退版到 v12.29.1 以前要注意**：舊版遇到空 `filepath` 會在儲存副檔、寫主檔時報錯。先備份資料庫，再執行 `DELETE FROM merge_draft_files WHERE filepath=''`，然後重新儲存副檔。
+
 ### 新共用模組
 
 - `app/services/customer_supplied.py`：`is_customer_supplied(part)` = 料號 strip + upper 後以 `-TAB` **結尾**才是客供料；`OC-10935B-TAB-C` 這種只是含 -TAB 的**不算**。新程式一律用它，不要自己寫字串判斷。

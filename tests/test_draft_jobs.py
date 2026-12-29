@@ -75,7 +75,7 @@ class DraftJobApiTests(unittest.TestCase):
             job = self._wait(body["job_id"])
             sync = self.client.get("/api/schedule/drafts/7/download?file_id=3")
 
-        mock_collect.assert_called_once_with(7, file_id=3)
+        mock_collect.assert_called_with(7, file_id=3)
         self.assertEqual(job["status"], "done")
         self.assertEqual(job["filename"], "4500001_MODEL-A_副檔.xlsx")
         self.assertEqual(job["download_url"], f"/api/schedule/draft-jobs/{body['job_id']}/file")
@@ -104,7 +104,7 @@ class DraftJobApiTests(unittest.TestCase):
             job = self._wait(start.json()["job_id"])
             sync = self.client.post("/api/schedule/drafts/download", json={"order_ids": [1, 2]})
 
-        mock_collect.assert_called_once_with([1, 2])
+        mock_collect.assert_called_with([1, 2])
         self.assertEqual(job["status"], "done")
         self.assertTrue(job["filename"].endswith(".zip"))
         self.assertIn("副檔草稿", job["filename"])

@@ -1215,7 +1215,7 @@ class MergeDraftDetailTests(unittest.TestCase):
         mock_sync.assert_called_once_with(raw_bom)
         self.assertEqual(planned_bom_files, [synced_bom])
 
-    def test_rebuild_merge_drafts_lightweight_mode_skips_bom_and_draft_file_writes(self):
+    def test_rebuild_merge_drafts_lightweight_mode_defers_draft_file_writes(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             main_path = Path(temp_dir) / "main.xlsx"
             main_path.write_bytes(b"test")
@@ -1240,7 +1240,6 @@ class MergeDraftDetailTests(unittest.TestCase):
                  patch("app.services.merge_drafts.db.get_bom_files_by_models", return_value=[raw_bom]), \
                  patch("app.services.merge_drafts.db.replace_merge_draft"), \
                  patch("app.services.merge_drafts.db.replace_order_decisions"), \
-                 patch("app.services.merge_drafts.db.get_merge_draft_files", return_value=[]) as mock_get_files, \
                  patch("app.services.merge_drafts._build_running_stock", return_value={}), \
                  patch("app.services.merge_drafts._load_effective_moq", return_value={}), \
                  patch("app.services.merge_drafts.db.get_st_inventory_stock", return_value={}), \
@@ -1262,10 +1261,9 @@ class MergeDraftDetailTests(unittest.TestCase):
 
         self.assertEqual(result, [active_draft])
         mock_sync.assert_not_called()
-        mock_cleanup.assert_not_called()
+        mock_cleanup.assert_called_once_with(5)  # 舊 Excel 要清掉，不能再被下載
         mock_write.assert_not_called()
-        mock_replace_files.assert_not_called()
-        mock_get_files.assert_called_once_with(5)
+        mock_replace_files.assert_called_once_with(5, [], [])
 
     def test_rebuild_merge_drafts_persists_cleaned_shortage_decisions(self):
         with tempfile.TemporaryDirectory() as temp_dir:

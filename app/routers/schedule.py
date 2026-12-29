@@ -74,6 +74,7 @@ from ..services.merge_drafts import (
     collect_selected_merge_drafts_download,
     collect_selected_committed_merge_drafts_download,
     build_download_file,
+    build_draft_download_file,
 )
 from ..services import draft_jobs
 from ..services.server_downloads import maybe_server_save_response
@@ -1874,13 +1875,12 @@ def start_save_selected_schedule_drafts_job(req: BatchDispatchRequest):
     return _start_draft_job("drafts-save", key, lambda _work_dir: update_selected_schedule_drafts(req))
 
 
-# 下載類 job 用 GET 開始：跟原本 GET 下載一樣在唯讀模式也能用（不產生資料異動，只產生暫存檔）。
+# 下載類 job 用 GET 開始：跟原本 GET 下載一樣在唯讀模式也能用（不改訂單與計算結果，只產生檔案）。
 @router.get("/schedule/draft-download-job/draft/{draft_id}")
 def start_download_schedule_draft_job(draft_id: int, file_id: int | None = None):
     """下載單一副檔（背景產生檔案）：檔案內容同 GET /schedule/drafts/{draft_id}/download。"""
     def work(work_dir: Path) -> dict:
-        entries, archive_label = collect_merge_draft_download(draft_id, file_id=file_id)
-        return build_download_file(entries, archive_label, work_dir)
+        return build_draft_download_file(lambda: collect_merge_draft_download(draft_id, file_id=file_id), work_dir)
     return _start_draft_job("draft-download", str(draft_id), work, produces_file=True)
 
 
@@ -1888,8 +1888,7 @@ def start_download_schedule_draft_job(draft_id: int, file_id: int | None = None)
 def start_download_selected_schedule_drafts_job(order_ids: list[int] = Query(default=[])):
     """下載勾選訂單的副檔（背景）：檔案內容同 POST /schedule/drafts/download。"""
     def work(work_dir: Path) -> dict:
-        entries, archive_label = collect_selected_merge_drafts_download(order_ids)
-        return build_download_file(entries, archive_label, work_dir)
+        return build_draft_download_file(lambda: collect_selected_merge_drafts_download(order_ids), work_dir)
     return _start_draft_job("drafts-download", _order_ids_job_key(order_ids), work, produces_file=True)
 
 
