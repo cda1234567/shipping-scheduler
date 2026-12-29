@@ -1209,6 +1209,7 @@ def delete_order(order_id: int):
 
 @router.post("/schedule/orders/{order_id}/cancel")
 @_serialized_handler
+@serialized_draft_files
 def cancel_order(order_id: int):
     """取消訂單。已發料的會跳警報。"""
     order = db.get_order(order_id)
@@ -1445,10 +1446,13 @@ def batch_dispatch(req: BatchDispatchRequest):
 
 @router.put("/schedule/shortage-settings")
 @_serialized_handler
+@serialized_draft_files
 def update_schedule_shortage_settings(req: BatchDispatchRequest):
     normalized_order_ids = _normalize_order_ids(req.order_ids)
     if not normalized_order_ids:
         raise HTTPException(400, "請先選擇要更新的訂單")
+    if any((db.get_order(order_id) or {}).get("status") in ("dispatched", "completed") for order_id in normalized_order_ids):
+        raise HTTPException(409, "部分訂單已發料，補料設定沒有更改，請重新整理頁面後再試")
 
     decision_updates = build_order_decision_allocations(
         normalized_order_ids,

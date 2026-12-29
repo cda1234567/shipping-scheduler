@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import os
 import shutil
 import sqlite3
@@ -99,7 +98,7 @@ class DefectiveDeleteAfterReplayTests(unittest.TestCase):
         db.log_activity("order_rollback", "從訂單 X (M) 開始強制反悔，共 1 筆，主檔已還原")
         time.sleep(0.01)
         if replay:
-            asyncio.run(defectives.replay_after_rollback(DefectiveReplayRequest(cutoff="2020-01-01T00:00:00")))
+            defectives.replay_after_rollback(DefectiveReplayRequest(cutoff="2020-01-01T00:00:00"))
             time.sleep(0.01)
 
     def manual_edit(self, row: int, col: int, value):

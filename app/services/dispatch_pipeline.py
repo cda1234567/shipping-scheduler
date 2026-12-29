@@ -1125,6 +1125,20 @@ def precise_rollback_dispatch_session(session: dict, *, backup_dir: str) -> dict
     }
 
 
+def _ensure_plan_still_pending(plan: DispatchPlan) -> None:
+    """拿到鎖後再確認一次：排隊等待期間，同一張單可能已被另一個請求寫入或取消。"""
+    for context in plan.contexts:
+        order = db.get_order(context.order_id)
+        draft = db.get_merge_draft(int(context.draft["id"])) if context.draft else None
+        if (
+            not order
+            or order.get("status") not in ("pending", "merged")
+            or (context.draft and (not draft or draft.get("status") != "active"))
+        ):
+            name = f"{context.order.get('po_number', '')} {context.order.get('model', '')}".strip()
+            raise HTTPException(409, f"訂單 {name} 已發料、已取消或副檔已變更，沒有寫入主檔，請重新整理頁面後再試")
+
+
 # 整段都拿著副檔鎖：主檔已扣料、訂單或副檔還沒標成已發料的空窗內，若有人儲存副檔，
 # 會把正在寫入的單重複扣料，或當成失效副檔刪掉。
 @serialized_main_file_write
@@ -1144,6 +1158,7 @@ def commit_dispatch_plan(
     processed_sessions: list[dict] = []
     committed_draft_ids: list[int] = []
     batch_backup_reference = ""
+    _ensure_plan_still_pending(plan)
 
     try:
         use_batch_merge = (

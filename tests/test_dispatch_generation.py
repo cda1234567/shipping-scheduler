@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import io
-import asyncio
 import tempfile
 import unittest
 from contextlib import ExitStack
@@ -62,7 +61,7 @@ class DispatchGenerationTests(unittest.TestCase):
                 }))
 
                 for row, value in ((2, "275"), (3, "0")):
-                    result = asyncio.run(edit_main_cell(EditCellRequest(row=row, col=9, value=value)))
+                    result = edit_main_cell(EditCellRequest(row=row, col=9, value=value))
                     self.assertTrue(result["supplement_synced"])
                 saved_bytes = main_path.read_bytes()
                 request = type("Request", (), {"query_params": {}, "headers": {}})()

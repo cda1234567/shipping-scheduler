@@ -3924,9 +3924,16 @@ async function saveManualMoq(partNumber, input, button) {
   }
 }
 
+const _committingDraftIds = new Set();
+
 async function handleCommitDraft(draftId, model) {
+  if (_committingDraftIds.has(draftId)) {
+    showToast("這張單正在寫入主檔，請稍候");
+    return;
+  }
   if (!confirm(`確認要依照 ${model} 的副檔寫入主檔嗎？`)) return;
 
+  _committingDraftIds.add(draftId);
   try {
     const result = await apiPost(`/api/schedule/drafts/${draftId}/commit`);
     showDispatchReconcileToast(result, `已依副檔寫入主檔，merge ${result.merged_parts} 筆`, { tone: "success" });
@@ -3938,6 +3945,8 @@ async function handleCommitDraft(draftId, model) {
     }
   } catch (error) {
     showToast("副檔提交失敗: " + error.message, { tone: "error" });
+  } finally {
+    _committingDraftIds.delete(draftId);
   }
 }
 

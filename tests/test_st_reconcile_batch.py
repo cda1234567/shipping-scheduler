@@ -252,7 +252,7 @@ class BatchReconcileTests(unittest.TestCase):
         records = db.get_defective_records()
         with patch.object(defectives, 'backup_main_file') as backup:
             with self.assertRaises(HTTPException) as caught:
-                asyncio.run(defectives.replay_after_rollback(DefectiveReplayRequest(cutoff='2026-09-19T10:00:00')))
+                defectives.replay_after_rollback(DefectiveReplayRequest(cutoff='2026-09-19T10:00:00'))
         self.assertEqual(caught.exception.status_code, 400)
         backup.assert_not_called()
         self.assertEqual(self.main.read_bytes(), before)
@@ -311,7 +311,7 @@ class BatchReconcileTests(unittest.TestCase):
         self.assertEqual([r['part_number'] for b in listed['archived_batches'] for r in b['items']], ['EC-20128A-TAB'])
         self.assertFalse(listed['batches'][0]['can_delete'])
         with self.assertRaises(HTTPException):
-            asyncio.run(defectives.delete_batch(batch_id))
+            defectives.delete_batch(batch_id)
         self.assertEqual(db.get_defective_records(), records_before)
         self.main.write_bytes(original)
         listed = asyncio.run(defectives.list_batches())
@@ -615,7 +615,7 @@ class BatchReconcileTests(unittest.TestCase):
         from app.routers import defectives
         with patch.object(defectives, 'BACKUP_DIR', Path(self.tmp.name) / 'backups'), \
                 patch.object(defectives, '_refresh_active_merge_drafts_after_main_change'):
-            return asyncio.run(defectives.delete_batch(batch_id))
+            return defectives.delete_batch(batch_id)
 
     def test_reversal_after_count_preserves_original_deduction_history(self):
         batch_id = self.prepare_defective_reversal()
@@ -686,7 +686,7 @@ class BatchReconcileTests(unittest.TestCase):
         with patch.object(defectives, 'BACKUP_DIR', Path(self.tmp.name) / 'backups'), \
                 patch.object(db, '_now', return_value='2026-09-24T10:00:00'), \
                 patch.object(defectives, '_refresh_active_merge_drafts_after_main_change', side_effect=RuntimeError('draft failed')):
-            result = asyncio.run(defectives.delete_batch(batch_id))
+            result = defectives.delete_batch(batch_id)
         self.assertTrue(result['ok'])
         self.assertEqual(read_stock(str(self.main))['EC-20128A-TAB'], 780)
         self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM defective_deleted_history').fetchone()[0], 2)

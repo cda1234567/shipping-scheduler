@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import io
+import os
+import uuid
 from pathlib import Path
 from urllib.parse import quote
 
@@ -18,8 +20,8 @@ from .. import database as db
 from ..config import BACKUP_DIR, MAIN_FILE_DIR
 from ..services.server_downloads import maybe_server_save_bytes_response, maybe_server_save_response
 from ..models import UpdateMoqRequest
-from ..services.main_negative_format import main_file_download_bytes, save_main_workbook
-from ..services.main_preview import get_main_preview_json_bytes
+from ..services.main_negative_format import main_file_download_bytes
+from ..services.main_preview import _format_cell_value, get_main_preview_json_bytes
 from ..services.main_reader import (
     find_legacy_snapshot_stock_fixes,
     read_moq,
@@ -32,6 +34,7 @@ import re as _re_main
 from ..services.main_file_recalc import find_batch_col_for_cell, recalc_batch_balances_for_cell
 from ..services.main_file_lock import serialized_main_file_write
 from ..services.main_file_rollover import rollover_main_file
+from ..services.merge_to_main import _save_workbook_atomically
 
 
 def _compute_part_last_balance_batch(main_path: str) -> dict[str, str]:
@@ -114,13 +117,20 @@ def _repair_legacy_snapshot_if_needed(main_path: str, snapshot: dict[str, dict])
 
 
 @router.post("/main-file/upload")
-async def upload_main_file(file: UploadFile = File(...)):
+@serialized_main_file_write
+def upload_main_file(file: UploadFile = File(...)):
     ext = Path(file.filename or "").suffix.lower()
     if ext not in {".xlsx", ".xls", ".xlsm"}:
         raise HTTPException(400, "只支援 xlsx / xls / xlsm")
 
     dest = MAIN_FILE_DIR / f"main{ext}"
-    dest.write_bytes(await file.read())
+    # 先寫暫存檔再一次替換，其他人讀主檔時不會讀到寫一半的檔
+    staged = MAIN_FILE_DIR / f".upload-{uuid.uuid4().hex}{ext}"
+    try:
+        staged.write_bytes(file.file.read())
+        os.replace(staged, dest)
+    finally:
+        staged.unlink(missing_ok=True)
 
     stock = read_stock(str(dest))
     moq = read_moq(str(dest))
@@ -138,7 +148,8 @@ async def upload_main_file(file: UploadFile = File(...)):
 
 
 @router.post("/main-file/snapshot")
-async def set_snapshot():
+@serialized_main_file_write
+def set_snapshot():
     """把目前主檔重新設成缺料計算的快照基準。"""
     main_path = db.get_setting("main_file_path")
     if not main_path or not Path(main_path).exists():
@@ -156,10 +167,10 @@ async def set_snapshot():
 
 
 @router.post("/main-file/rollover")
-async def rollover_to_new_main_file(period_label: str, file: UploadFile = File(...)):
+def rollover_to_new_main_file(period_label: str, file: UploadFile = File(...)):
     try:
         result = rollover_main_file(
-            content=await file.read(),
+            content=file.file.read(),
             filename=file.filename or "",
             period_label=period_label,
         )
@@ -445,6 +456,9 @@ class EditCellRequest(BaseModel):
     row: int = Field(..., ge=1)
     col: int = Field(..., ge=1)
     value: str = ""
+    # 畫面上這列的料號、這欄（含）以左的欄標題 {欄號: 文字}；用來確認座標沒有因插欄 / 刪欄而指到別格
+    expected_part: str | None = None
+    expected_headers: dict[int, str] = Field(default_factory=dict)
 
 
 class UpdateVendorRequest(BaseModel):
@@ -619,7 +633,7 @@ def _build_purchase_reminder_export(items: list[PurchaseReminderExportItem]) -> 
 
 
 @router.patch("/main-file/vendor")
-async def update_main_vendor(req: UpdateVendorRequest):
+def update_main_vendor(req: UpdateVendorRequest):
     main_path = db.get_setting("main_file_path")
     if not main_path or not Path(main_path).exists():
         raise HTTPException(404, "找不到主檔")
@@ -681,14 +695,29 @@ async def export_purchase_reminders(request: Request, req: PurchaseReminderExpor
     )
 
 
+def _cell_moved(ws, req: EditCellRequest) -> bool:
+    """畫面送來的料號 / 欄標題和目前主檔不同，代表等待期間有人插欄或刪欄，座標已指到別格。"""
+    checks = [(1, col, text) for col, text in req.expected_headers.items() if col >= 1]
+    if req.expected_part is not None:
+        checks.append((req.row, 1, req.expected_part))
+    for row, col, expected in checks:
+        if (row, col) == (req.row, req.col):
+            continue
+        cell = ws.cell(row=row, column=col)
+        if cell.data_type == "f":
+            continue  # 公式的顯示值這裡讀不到，無法比對
+        if _format_cell_value(cell.value, cell.number_format).strip() != expected.strip():
+            return True
+    return False
+
+
 @router.patch("/main-file/cell")
-async def edit_main_cell(req: EditCellRequest):
+@serialized_main_file_write
+def edit_main_cell(req: EditCellRequest):
     """修改主檔指定 cell 的值（自動備份）。"""
     main_path = db.get_setting("main_file_path")
     if not main_path or not Path(main_path).exists():
         raise HTTPException(404, "找不到主檔")
-
-    backup_main_file(main_path, str(BACKUP_DIR))
 
     is_xlsm = Path(main_path).suffix.lower() == ".xlsm"
     wb = openpyxl.load_workbook(main_path, keep_vba=is_xlsm)
@@ -697,6 +726,10 @@ async def edit_main_cell(req: EditCellRequest):
         ws = wb[req.sheet] if req.sheet in wb.sheetnames else wb.active
     else:
         ws = wb.active
+
+    if _cell_moved(ws, req):
+        wb.close()
+        raise HTTPException(409, "主檔欄位剛才已變動，這格沒有儲存，請重新整理主檔預覽後再改")
 
     cell = ws.cell(row=req.row, column=req.col)
     old_value = cell.value
@@ -717,6 +750,7 @@ async def edit_main_cell(req: EditCellRequest):
         if str(part).strip()
     }
 
+    backup_main_file(main_path, str(BACKUP_DIR))
     cell.value = _main_cell_write_value(ws, row=req.row, col=req.col, value=new_value)
     recalc_result = recalc_batch_balances_for_cell(
         ws,
@@ -724,7 +758,7 @@ async def edit_main_cell(req: EditCellRequest):
         col=req.col,
         snapshot_stock=snapshot_stock,
     )
-    save_main_workbook(wb, main_path)
+    _save_workbook_atomically(wb, main_path)
     supplement_sync = _sync_supplement_from_main_cell(
         ws,
         row=req.row,

@@ -107,6 +107,7 @@ class StPackageBreakdownTests(InMemoryDbTestCase):
 
 
 class DispatchPipelineStPackageHookTests(unittest.TestCase):
+    @patch("app.services.dispatch_pipeline._ensure_plan_still_pending", new=lambda plan: None)  # 訂單是假資料，不在資料庫
     def test_commit_dispatch_plan_consumes_st_packages_after_success(self):
         context = DispatchContext(order={"id": 1}, groups=[], all_components=[], supplements={"PART-1": 300})
         plan = DispatchPlan(

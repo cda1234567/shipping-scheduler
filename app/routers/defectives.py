@@ -43,6 +43,7 @@ from ..services.overrun_deduction import (
 )
 from ..snapshot_sync import refresh_snapshot_from_main
 
+# 會改主檔的端點用同步 def（進 threadpool）並全程拿主檔鎖：等寫主檔時不卡住整個網站，也不會互相覆蓋。
 router = APIRouter(prefix="/defectives", tags=["defectives"])
 log = logging.getLogger(__name__)
 OVERRUN_DEDUCT_HEADER = "加工多打扣帳"
@@ -320,7 +321,8 @@ async def preview_add_defectives(batch_id: int, file: UploadFile = File(...)):
 
 
 @router.post("/import-confirm")
-async def confirm_defectives(req: DefectiveImportConfirmRequest):
+@serialized_main_file_write
+def confirm_defectives(req: DefectiveImportConfirmRequest):
     """確認不良品 preview 後，正式扣帳並建立/追加批次。"""
     if not req.items:
         raise HTTPException(400, "沒有可扣帳的不良品資料")
@@ -366,7 +368,8 @@ async def confirm_defectives(req: DefectiveImportConfirmRequest):
 
 
 @router.post("/import")
-async def import_defectives(file: UploadFile = File(...)):
+@serialized_main_file_write
+def import_defectives(file: UploadFile = File(...)):
     """匯入副檔格式的不良品 Excel → 自動扣主檔庫存 + 建立批次紀錄。"""
     if not file.filename:
         raise HTTPException(400, "請選擇檔案")
@@ -376,7 +379,7 @@ async def import_defectives(file: UploadFile = File(...)):
         raise HTTPException(400, "僅支援 .xlsx / .xls / .xlsm")
 
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        content = await file.read()
+        content = file.file.read()
         tmp.write(content)
         tmp_path = tmp.name
 
@@ -441,7 +444,8 @@ async def import_defectives(file: UploadFile = File(...)):
 
 
 @router.post("/batches/{batch_id}/add")
-async def add_item_to_batch(batch_id: int, file: UploadFile = File(...)):
+@serialized_main_file_write
+def add_item_to_batch(batch_id: int, file: UploadFile = File(...)):
     """對已存在的批次追加不良品項目（解析 Excel + 扣主檔）。"""
     target_batch = _get_defective_batch(batch_id)
     if not target_batch:
@@ -452,7 +456,7 @@ async def add_item_to_batch(batch_id: int, file: UploadFile = File(...)):
         raise HTTPException(400, "僅支援 .xlsx / .xls / .xlsm")
 
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        tmp.write(await file.read())
+        tmp.write(file.file.read())
         tmp_path = tmp.name
 
     try:
@@ -544,7 +548,8 @@ async def preview_model_overrun(req: OverrunDeductionRequest):
 
 
 @router.post("/overrun")
-async def create_model_overrun(req: OverrunDeductionRequest):
+@serialized_main_file_write
+def create_model_overrun(req: OverrunDeductionRequest):
     """依機種與多打 pcs 建立一筆可回復的加工多打扣帳批次。"""
     main_path = _require_main_path()
     try:
@@ -646,7 +651,8 @@ async def preview_overrun_detail_import(file: UploadFile = File(...)):
 
 
 @router.post("/overrun/import-confirm")
-async def confirm_overrun_detail_import(req: OverrunImportConfirmRequest):
+@serialized_main_file_write
+def confirm_overrun_detail_import(req: OverrunImportConfirmRequest):
     """確認加工多打明細缺漏料號處理後，正式扣帳。"""
     if not req.items:
         raise HTTPException(400, "沒有可扣帳的料號資料")
@@ -745,7 +751,8 @@ async def confirm_overrun_detail_import(req: OverrunImportConfirmRequest):
 
 
 @router.post("/overrun/import")
-async def import_overrun_detail(file: UploadFile = File(...)):
+@serialized_main_file_write
+def import_overrun_detail(file: UploadFile = File(...)):
     """匯入加工廠提供的多打扣帳明細，直接依料號數量扣主檔。"""
     if not file.filename:
         raise HTTPException(400, "請選擇檔案")
@@ -755,7 +762,7 @@ async def import_overrun_detail(file: UploadFile = File(...)):
         raise HTTPException(400, "僅支援 .xlsx / .xls / .xlsm")
 
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        content = await file.read()
+        content = file.file.read()
         tmp.write(content)
         tmp_path = tmp.name
 
@@ -830,7 +837,8 @@ async def import_overrun_detail(file: UploadFile = File(...)):
 
 
 @router.post("/replay-after-rollback")
-async def replay_after_rollback(req: DefectiveReplayRequest):
+@serialized_main_file_write
+def replay_after_rollback(req: DefectiveReplayRequest):
     main_path = _require_main_path()
     cutoff = str(req.cutoff or "").strip()
     ensure_defective_replay_allowed(cutoff)
@@ -845,7 +853,7 @@ async def replay_after_rollback(req: DefectiveReplayRequest):
 
 
 @router.delete("/batches/{batch_id}")
-async def delete_batch(batch_id: int):
+def delete_batch(batch_id: int):
     return _delete_batch_with_history(batch_id)
 
 

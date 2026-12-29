@@ -18,6 +18,8 @@ let _partLocations = {};
 let _batchLocations = {};
 let _keyboardScrollBound = false;
 let _saveStatusTimer = null;
+let _headerTexts = new Map();
+let _partTexts = new Map();
 
 export async function navigateToPart(partNumber, batchCode = "") {
   const key = String(partNumber || "").trim().toUpperCase();
@@ -228,6 +230,7 @@ function mountLuckysheet(payload) {
 
   const sheet = payload.sheet || {};
   const celldata = buildCelldata(sheet);
+  rememberPositions(sheet);
 
   _partLocations = {};
   _batchLocations = {};
@@ -335,6 +338,8 @@ function mountLuckysheet(payload) {
           _suppressNextHook = false;
           return;
         }
+        // 只是套格式、內容沒變就不寫主檔（慢電腦上標題列套格式會晚於上面的時間限制才觸發）
+        if (cellText(oldValue) === cellText(newValue)) return;
         const row = r + 1;
         const col = c + 1;
         let value = "";
@@ -346,11 +351,16 @@ function mountLuckysheet(payload) {
         // 字色只依當下值：改成 >=0 立刻變回黑字，改成 <0 立刻變紅字
         syncEditedCellFontColor(r, c, newValue);
         setSaveStatus(`R${row}C${col} 儲存中，正在重算後續結餘`, "working");
+        const position = expectedPosition(row, col);
+        // 改的是欄標題 / 料號本身：重新載入前不再拿它來核對
+        if (row === 1) _headerTexts.delete(col);
+        if (col === 1) _partTexts.delete(row);
         apiPatch("/api/main-file/cell", {
           sheet: _activeSheet,
           row,
           col,
           value,
+          ...position,
         }).then(async json => {
           if (json?.ok) {
             // 主檔已存檔，mtime 已變：有帶新版本就記下，沒帶就清掉讓下次切回分頁重抓
@@ -403,11 +413,13 @@ function mountLuckysheet(payload) {
               showToast(`已修改 R${row}C${col}: ${json.old_value ?? ""} → ${json.new_value ?? value}${syncMessage}${scheduleRefreshMessage}`);
             }
           } else {
-            setSaveStatus(`R${row}C${col} 儲存失敗`, "error", 9000);
+            undoFailedEdit(r, c, oldValue, newValue, position);
+            setSaveStatus(`R${row}C${col} 儲存失敗，已還原`, "error", 9000);
             showToast(`儲存失敗：${json?.detail || ""}`, "error");
           }
         }).catch(err => {
-          setSaveStatus(`R${row}C${col} 儲存失敗`, "error", 9000);
+          undoFailedEdit(r, c, oldValue, newValue, position);
+          setSaveStatus(`R${row}C${col} 儲存失敗，已還原`, "error", 9000);
           showToast(`儲存失敗：${err.message}`, "error");
         });
       },
@@ -657,6 +669,42 @@ function setLuckysheetScrollLeft(ls, stage, scrollLeft) {
     scrollX.scrollLeft = normalizedLeft;
     scrollX.dispatchEvent(new Event("scroll", { bubbles: true }));
   }
+}
+
+function cellText(cell) {
+  return String((cell && typeof cell === "object" ? cell.v ?? cell.m : cell) ?? "");
+}
+
+// 讓後端確認這格還是同一個料號、同一欄（主檔可能剛被插欄或刪欄）。
+// 用後端給的原文，不用 Luckysheet 的值：它會把日期、開頭的 0、1E5 轉成數字。
+function rememberPositions(sheet) {
+  _headerTexts = new Map();
+  _partTexts = new Map();
+  for (const row of sheet?.rows || []) {
+    for (const cell of row.cells || []) {
+      if (row.index === 1) _headerTexts.set(cell.col, String(cell.value ?? ""));
+      if (cell.col === 1) _partTexts.set(row.index, String(cell.value ?? ""));
+    }
+  }
+}
+
+// 存檔失敗就把畫面還原，避免看起來像已存進主檔
+function undoFailedEdit(r, c, oldValue, newValue, position) {
+  if (r === 0 && position.expected_headers[c + 1] !== undefined) _headerTexts.set(c + 1, position.expected_headers[c + 1]);
+  if (c === 0 && position.expected_part !== undefined) _partTexts.set(r + 1, position.expected_part);
+  const current = window.luckysheet?.getluckysheetfile?.()[0]?.data?.[r]?.[c];
+  if (cellText(current) !== cellText(newValue)) return; // 之後又改過，不要蓋掉
+  _suppressProgrammaticUpdates += 1;
+  const value = cellText(oldValue);
+  window.luckysheet.setCellValue(r, c, oldValue && typeof oldValue === "object" ? { ...oldValue } : { v: value, fc: fontColorForValue(value) });
+}
+
+function expectedPosition(row, col) {
+  const headers = {};
+  for (const [headerCol, text] of _headerTexts) {
+    if (headerCol <= col) headers[headerCol] = text;
+  }
+  return { expected_headers: headers, ...(_partTexts.has(row) ? { expected_part: _partTexts.get(row) } : {}) };
 }
 
 function parseDisplayNumber(value) {

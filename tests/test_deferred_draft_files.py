@@ -16,8 +16,8 @@ from fastapi import HTTPException
 
 from app import database as db
 from app.models import BatchDispatchRequest, DecisionRequest
-from app.routers import schedule
-from app.services import merge_drafts
+from app.routers import defectives, main_file, schedule
+from app.services import main_file_lock, merge_drafts
 from app.services.dispatch_pipeline import DispatchContext, DispatchPlan, commit_dispatch_plan
 
 
@@ -339,6 +339,145 @@ class DeferredDraftFilesTests(unittest.TestCase):
 
     def test_delete_order_waits_for_main_write(self):
         self.assert_request_waits_and_is_rejected(lambda _draft_id: lambda: schedule.delete_order(self.first))
+
+    def test_cancel_during_main_write_raises_alert_instead_of_cancelling(self):
+        self.defer()
+        with ThreadPoolExecutor(1) as pool:
+            with merge_drafts._DRAFT_FILES_LOCK:  # 寫主檔進行中
+                waiting = pool.submit(schedule.cancel_order, self.first)
+                self.assertFalse(wait([waiting], timeout=1).done)
+                db.update_order(self.first, status="dispatched")
+            self.assertTrue(waiting.result(30)["alert"])
+        self.assertEqual(db.get_order(self.first)["status"], "dispatched")
+
+    def test_shortage_settings_wait_for_main_write(self):
+        self.assert_request_waits_and_is_rejected(lambda _draft_id: lambda: schedule.update_schedule_shortage_settings(
+            BatchDispatchRequest(order_ids=[self.first], order_supplements={self.first: {"PART-1": 99}})))
+
+    def draft_plan(self):
+        return DispatchPlan(
+            main_path=str(self.main_path),
+            contexts=[DispatchContext(order=db.get_order(self.first), groups=[], all_components=[],
+                                      draft=db.get_merge_draft(self.draft_id(self.first)))],
+            preview={},
+            use_drafts=True,
+        )
+
+    def test_same_order_submitted_twice_is_written_once(self):
+        self.defer()
+        plans = [self.draft_plan(), self.draft_plan()]  # 兩個請求都在寫入前就準備好了
+        writes = []
+
+        def dispatch(*_args, **_kwargs):
+            writes.append(1)
+            db.update_order(self.first, status="dispatched")
+            return {"ok": True, "order_id": self.first, "merged_parts": 1}
+
+        with ThreadPoolExecutor(2) as pool:
+            jobs = [pool.submit(commit_dispatch_plan, plan, backup_dir=str(self.directory), execute_dispatcher=dispatch,
+                                snapshot_refresher=lambda _path: 0) for plan in plans]
+            errors = [job.exception(30) for job in jobs]
+        self.assertEqual(len(writes), 1)
+        self.assertEqual([getattr(error, "status_code", None) for error in errors if error], [409])
+
+    def test_order_cancelled_while_waiting_is_not_written(self):
+        self.defer()
+        plan = self.draft_plan()
+        db.update_order(self.first, status="cancelled")
+        with self.assertRaises(HTTPException):
+            commit_dispatch_plan(plan, backup_dir=str(self.directory), execute_dispatcher=lambda *a, **k: self.fail("不可寫入"))
+
+    def change_main_during_write(self, request):
+        """寫主檔讀檔到存檔之間送出的修改，要排隊；兩邊的內容都要留在主檔。"""
+        with ThreadPoolExecutor(1) as pool, patch.object(main_file, "BACKUP_DIR", self.directory / "backups"), \
+                patch.object(defectives, "BACKUP_DIR", self.directory / "backups"):
+            with main_file_lock._MAIN_FILE_WRITE_LOCK:
+                workbook = openpyxl.load_workbook(self.main_path)
+                waiting = pool.submit(request)
+                self.assertFalse(wait([waiting], timeout=1).done)
+                for row, value in ((1, "1-1"), (2, 5)):
+                    workbook.active.cell(row=row, column=9, value=value)
+                workbook.save(self.main_path)
+            waiting.result(30)
+        cells = self.cells(self.main_path)
+        self.assertEqual([cells[0][8], cells[1][8]], ["1-1", 5])
+        return cells
+
+    def test_cell_edit_does_not_erase_main_write(self):
+        cells = self.change_main_during_write(lambda: main_file.edit_main_cell(main_file.EditCellRequest(
+            row=2, col=4, value="新品名", expected_part="PART-1", expected_headers={1: "料號", 4: "品名"})))
+        self.assertEqual(cells[1][3], "新品名")
+
+    def test_defective_deduction_does_not_erase_main_write(self):
+        from app.models import DefectiveImportConfirmRequest
+        cells = self.change_main_during_write(lambda: defectives.confirm_defectives(DefectiveImportConfirmRequest(
+            source_filename="x.xlsx", items=[{"source_row": 5, "part_number": "PART-1", "defective_qty": 3}])))
+        self.assertIn("不良品扣帳", cells[0])
+
+    def edit(self, row, col, value, **expected):
+        with patch.object(main_file, "BACKUP_DIR", self.directory / "backups"):
+            return main_file.edit_main_cell(main_file.EditCellRequest(row=row, col=col, value=value, **expected))
+
+    def test_cell_edit_is_rejected_when_column_moved(self):
+        before = self.main_path.read_bytes()
+        # 第 4 欄標題相同、但左邊的欄變了，也代表指到別批
+        for expected in ({"expected_headers": {4: "廠商"}}, {"expected_headers": {2: "1-1", 4: "品名"}},
+                         {"expected_part": "PART-9"}):
+            with self.subTest(expected), self.assertRaises(HTTPException) as caught:
+                self.edit(2, 4, "x", **expected)
+            self.assertEqual(caught.exception.status_code, 409)
+        self.assertEqual(self.main_path.read_bytes(), before)
+
+    def test_cell_edit_accepts_what_the_preview_shows(self):
+        import datetime
+        from openpyxl.worksheet.formula import ArrayFormula
+        from app.services.main_preview import read_live_main_preview
+        workbook = openpyxl.load_workbook(self.main_path)
+        headers = [datetime.datetime(2026, 12, 29), "2026/12/29", "0045001234", "1E5", "10%", 0.25, "1.0", True,
+                   "a\nb", 4500059234, "=1+1", ArrayFormula("T1", "=1+1")]
+        for col, value in enumerate(headers, 9):
+            workbook.active.cell(row=1, column=col, value=value)
+        workbook.active.cell(row=1, column=14).number_format = "0%"
+        workbook.active.cell(row=3, column=1, value="00123")
+        workbook.save(self.main_path)
+        with patch("app.services.main_preview.MAIN_PREVIEW_CACHE_DIR", self.directory / "cache"):
+            rows = read_live_main_preview(str(self.main_path))["sheet"]["rows"]
+        shown = {cell["col"]: cell["value"] for cell in rows[0]["cells"]}
+        self.assertTrue(self.edit(3, 21, "5", expected_part="00123", expected_headers=shown)["ok"])
+
+    def test_readers_never_see_half_written_main_file(self):
+        from app.services import main_negative_format, merge_to_main
+        from app.services.main_reader import update_vendor
+        real = main_negative_format.save_main_workbook
+
+        def save(workbook, path):
+            self.assertNotEqual(Path(path), self.main_path)  # 只能寫暫存檔，再一次替換
+            real(workbook, path)
+
+        with patch.object(merge_to_main, "save_main_workbook", side_effect=save) as saved:
+            self.edit(2, 4, "x")
+            update_vendor(str(self.main_path), "PART-1", "V")
+            defectives.deduct_defectives_from_main(str(self.main_path), [{"part_number": "PART-1", "defective_qty": 1}])
+        self.assertEqual(saved.call_count, 3)
+
+    def test_every_main_file_endpoint_waits_for_main_write_without_blocking_the_site(self):
+        import inspect
+        from unittest.mock import MagicMock
+        endpoints = {
+            main_file.edit_main_cell: 1, main_file.upload_main_file: 1, main_file.set_snapshot: 0,
+            defectives.confirm_defectives: 1, defectives.import_defectives: 1, defectives.add_item_to_batch: 2,
+            defectives.create_model_overrun: 1, defectives.confirm_overrun_detail_import: 1,
+            defectives.import_overrun_detail: 1, defectives.replay_after_rollback: 1, defectives.delete_batch: 1,
+        }
+        for endpoint in (*endpoints, main_file.rollover_to_new_main_file, main_file.update_main_vendor):
+            self.assertFalse(inspect.iscoroutinefunction(endpoint), endpoint.__name__)
+        db.set_setting("main_file_path", "")  # 放行後會因為沒有主檔 / 假參數而失敗，不會真的寫入
+        with ThreadPoolExecutor(len(endpoints)) as pool:
+            with main_file_lock._MAIN_FILE_WRITE_LOCK:
+                jobs = {pool.submit(endpoint, *[MagicMock()] * count): endpoint.__name__
+                        for endpoint, count in endpoints.items()}
+                done = wait(jobs, timeout=1).done
+                self.assertEqual([jobs[job] for job in done], [])
 
     def test_old_database_gets_new_column(self):
         with db.get_conn() as conn:

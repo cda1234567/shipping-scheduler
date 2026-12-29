@@ -23,6 +23,10 @@ from app.models import BomComponent, BomFile
 from main import app
 
 
+# 訂單是假資料、不在資料庫裡的測試用；「寫入前再確認訂單狀態」由 test_deferred_draft_files.py 用真資料庫驗證
+orders_not_in_db = patch("app.services.dispatch_pipeline._ensure_plan_still_pending", new=lambda plan: None)
+
+
 class ApiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -717,6 +721,7 @@ class ApiTests(unittest.TestCase):
             main_file_path=str(main_path),
         )
 
+    @orders_not_in_db
     def test_batch_dispatch_processes_checked_orders_in_order(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             main_path = Path(temp_dir) / "main.xlsx"
@@ -1590,6 +1595,7 @@ class ApiTests(unittest.TestCase):
         self.assertAlmostEqual(by_part["PK-10001A"]["shortage_amount"], 0.6)
         self.assertNotIn("PK-50070A", by_part)
 
+    @orders_not_in_db
     def test_batch_dispatch_passes_allocated_supplements_to_each_order(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             main_path = Path(temp_dir) / "main.xlsx"
@@ -1635,6 +1641,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(batches[1]["supplements"], {})
         mock_replace.assert_called_once_with([1, 2], {1: {"PART-1": 3000}, 2: {}})
 
+    @orders_not_in_db
     def test_batch_dispatch_uses_saved_right_panel_supplements(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             main_path = Path(temp_dir) / "main.xlsx"
@@ -1684,6 +1691,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(mock_execute.call_args.args[5], {"PART-1": 3000.0})
         mock_replace.assert_called_once_with([1], {1: {"PART-1": 3000.0}})
 
+    @orders_not_in_db
     def test_main_write_preview_and_batch_dispatch_share_same_scoped_plan(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             main_path = Path(temp_dir) / "main.xlsx"
@@ -1783,6 +1791,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(batches[1]["decisions"], {"PART-B": "CreateRequirement"})
         self.assertEqual(batches[1]["supplements"], {"PART-B": 1200})
 
+    @orders_not_in_db
     def test_single_dispatch_and_batch_dispatch_share_same_single_order_plan(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             main_path = Path(temp_dir) / "main.xlsx"
@@ -1833,6 +1842,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(mock_replace.call_args_list[0].args, ([1], {1: {"PART-1": 3000}}))
         self.assertEqual(mock_replace.call_args_list[1].args, ([1], {1: {"PART-1": 3000}}))
 
+    @orders_not_in_db
     def test_batch_dispatch_allows_main_write_when_preview_has_non_ec_shortage(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             main_path = Path(temp_dir) / "main.xlsx"
@@ -1869,6 +1879,7 @@ class ApiTests(unittest.TestCase):
         mock_execute.assert_called_once()
         mock_replace.assert_called_once_with([1], {1: {}})
 
+    @orders_not_in_db
     def test_batch_dispatch_active_draft_uses_modal_request_overrides(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             main_path = Path(temp_dir) / "main.xlsx"
@@ -1917,6 +1928,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(mock_execute.call_args.args[5], {"PART-1": 3000.0})
         mock_replace.assert_called_once_with([1], {1: {"PART-1": 3000.0}})
 
+    @orders_not_in_db
     def test_batch_dispatch_rolls_back_processed_orders_when_later_order_fails(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             main_path = Path(temp_dir) / "main.xlsx"
@@ -1983,6 +1995,7 @@ class ApiTests(unittest.TestCase):
         mock_rebuild.assert_called_once_with([1])
         self.assertEqual(call_order, ["decisions", "supplements", "rebuild"])
 
+    @orders_not_in_db
     def test_commit_schedule_draft_uses_latest_saved_draft_context(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             main_path = Path(temp_dir) / "main.xlsx"
@@ -2020,6 +2033,7 @@ class ApiTests(unittest.TestCase):
         mock_replace.assert_called_once_with([1], {1: {"PART-1": 3000}})
         mock_mark.assert_called_once_with(5)
 
+    @orders_not_in_db
     def test_commit_schedule_draft_allows_non_ec_and_ec_shortages(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             main_path = Path(temp_dir) / "main.xlsx"
@@ -2067,6 +2081,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(allowed.json()["order_id"], 2)
         self.assertEqual(mock_execute.call_count, 2)
 
+    @orders_not_in_db
     def test_commit_schedule_draft_allows_ec_negative_stock(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             main_path = Path(temp_dir) / "main.xlsx"
@@ -2100,6 +2115,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(response.json()["order_id"], 3)
         mock_execute.assert_called_once()
 
+    @orders_not_in_db
     def test_active_draft_preview_and_commit_use_same_saved_context(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             main_path = Path(temp_dir) / "main.xlsx"
@@ -2163,6 +2179,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(mock_execute.call_args.args[4], {"EC-001": "CreateRequirement"})
         self.assertEqual(mock_execute.call_args.args[5], {"EC-001": 3000})
 
+    @orders_not_in_db
     def test_batch_dispatch_real_write_matches_preview_for_allowed_ec_shortage(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             main_path = Path(temp_dir) / "main.xlsx"
@@ -2224,6 +2241,7 @@ class ApiTests(unittest.TestCase):
             self.assertEqual(ws.cell(row=2, column=11).value, 90)
             wb.close()
 
+    @orders_not_in_db
     def test_active_draft_commit_real_write_matches_saved_draft_preview(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             main_path = Path(temp_dir) / "main.xlsx"
@@ -2304,6 +2322,7 @@ class ApiTests(unittest.TestCase):
             self.assertEqual(ws.cell(row=2, column=11).value, 90)
             wb.close()
 
+    @orders_not_in_db
     def test_update_and_commit_drafts_real_write_keeps_flat_ec_allocation_numbers(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             main_path = Path(temp_dir) / "main.xlsx"
