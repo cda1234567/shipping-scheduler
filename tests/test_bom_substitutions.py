@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
 from openpyxl import Workbook
 
+from app import database as db
 from app.services.bom_substitutions import allocate_substitution, find_rule
 from app.services.calculator import run
 from app.services.merge_to_main import preview_order_batches
@@ -26,6 +29,24 @@ RULE = {
 
 
 class BomSubstitutionTests(unittest.TestCase):
+    def test_same_rule_submitted_together_is_saved_once(self):
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(db, "DB_PATH", Path(temp_dir) / "test.db"):
+            db.init_db()
+            for round_no in range(15):
+                barrier = threading.Barrier(2)
+
+                def save():
+                    barrier.wait(5)
+                    try:
+                        db.save_bom_substitution_rule({**RULE, "old_part_number": f"OLD-{round_no}"})
+                        return "saved"
+                    except ValueError:
+                        return "duplicate"
+
+                with ThreadPoolExecutor(2) as pool:
+                    results = [future.result(30) for future in [pool.submit(save), pool.submit(save)]]
+                self.assertEqual(sorted(results), ["duplicate", "saved"])
+
     def test_rule_starts_from_selected_batch(self):
         self.assertIsNone(find_rule([RULE], model="MODEL-A", part_number="OLD-1", batch_code="1-9"))
         self.assertEqual(

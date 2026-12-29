@@ -31,6 +31,7 @@ from .merge_drafts import (
     _ensure_editable_bom_for_draft,
     rebuild_merge_drafts,
     restore_recent_committed_merge_drafts,
+    serialized_draft_files,
 )
 from ..snapshot_sync import refresh_snapshot_from_main
 
@@ -1124,7 +1125,10 @@ def precise_rollback_dispatch_session(session: dict, *, backup_dir: str) -> dict
     }
 
 
+# 整段都拿著副檔鎖：主檔已扣料、訂單或副檔還沒標成已發料的空窗內，若有人儲存副檔，
+# 會把正在寫入的單重複扣料，或當成失效副檔刪掉。
 @serialized_main_file_write
+@serialized_draft_files
 def commit_dispatch_plan(
     plan: DispatchPlan,
     *,

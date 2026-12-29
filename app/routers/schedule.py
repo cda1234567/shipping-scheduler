@@ -63,6 +63,7 @@ from ..services.main_event_rollback import PreciseRollbackUnavailable
 from ..services.merge_drafts import (
     rebuild_merge_drafts,
     delete_merge_draft_and_refresh,
+    serialized_draft_files,
     delete_order_and_refresh,
     get_schedule_draft_map,
     get_committed_schedule_draft_map,
@@ -725,6 +726,7 @@ def _resolve_draft_commit_plan(draft_id: int, main_path: str):
     )
 
 
+@serialized_draft_files
 def _apply_batch_draft_updates(
     req: BatchDispatchRequest,
     *,
@@ -738,7 +740,7 @@ def _apply_batch_draft_updates(
     draft_id_map = db.get_active_merge_draft_ids_by_order_ids(normalized_order_ids)
     missing_orders = [order_id for order_id in normalized_order_ids if order_id not in draft_id_map]
     if missing_orders:
-        raise HTTPException(400, "部分訂單尚未建立副檔，請先重新 merge")
+        raise HTTPException(400, "部分訂單已發料或尚未建立副檔，請重新整理頁面後再試")
 
     decision_updates = build_order_decision_allocations(
         normalized_order_ids,
@@ -1184,6 +1186,7 @@ def update_order_remark(order_id: int, req: UpdateOrderRemarkRequest):
 
 @router.delete("/schedule/orders/{order_id}")
 @_serialized_handler
+@serialized_draft_files
 def delete_order(order_id: int):
     """單筆刪除訂單：只刪網站 DB，不動正航。只限未封存的待排程 / 已 merge 單。
     這張單的副檔、補料設定、決策、替代料配置與 orders 列在同一個交易內刪除；
@@ -1787,6 +1790,7 @@ async def download_schedule_draft(draft_id: int, request: Request, file_id: int 
 
 @router.put("/schedule/drafts/{draft_id}")
 @_serialized_handler
+@serialized_draft_files
 def update_schedule_draft(draft_id: int, req: DecisionRequest):
     draft = db.get_merge_draft(draft_id)
     if not draft or draft.get("status") != "active":
@@ -1811,6 +1815,7 @@ def update_schedule_draft(draft_id: int, req: DecisionRequest):
 
 @router.delete("/schedule/drafts/{draft_id}")
 @_serialized_handler
+@serialized_draft_files
 def delete_schedule_draft(draft_id: int):
     detail = get_draft_detail(draft_id)
     delete_merge_draft_and_refresh(draft_id)

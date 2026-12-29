@@ -3305,6 +3305,7 @@ def save_bom_substitution_rule(payload: dict, rule_id: int | None = None) -> dic
         raise ValueError("替代策略不正確")
     now = _now()
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")  # 查重到寫入一次做完，同時送出兩筆相同設定只會成功一筆
         duplicate = conn.execute(
             "SELECT id FROM bom_substitution_rules "
             "WHERE status='active' AND model=? AND old_part_number=? AND id<>? LIMIT 1",

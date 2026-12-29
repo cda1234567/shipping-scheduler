@@ -809,7 +809,7 @@ def _write_draft_files(draft_id: int, file_plans: list[dict], *, root_dir: Path 
 _DRAFT_FILES_LOCK = threading.RLock()
 
 
-def _serialized_draft_files(func):
+def serialized_draft_files(func):
     @wraps(func)
     def wrapped(*args, **kwargs):
         with _DRAFT_FILES_LOCK:
@@ -821,7 +821,7 @@ def _pending_source_dir(draft_id: int) -> Path:
     return MERGE_DRAFT_DIR / f"draft_{draft_id}" / "source"
 
 
-@_serialized_draft_files
+@serialized_draft_files
 def _defer_draft_files(draft_id: int, file_plans: list[dict]) -> None:
     """只登記最新計算結果、不產生 Excel；舊檔一併刪掉，避免之後下載到舊數字。
 
@@ -870,7 +870,7 @@ def _get_ready_draft_files(draft_id: int) -> list[dict]:
         return [item for item in db.get_merge_draft_files(draft_id) if item.get("filepath")]
 
 
-@_serialized_draft_files
+@serialized_draft_files
 def rebuild_merge_drafts(
     order_ids: list[int],
     overrides: dict[int, dict] | None = None,

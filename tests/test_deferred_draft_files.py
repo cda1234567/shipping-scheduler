@@ -5,14 +5,18 @@ import tempfile
 import threading
 import unittest
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
 import openpyxl
 
+from fastapi import HTTPException
+
 from app import database as db
+from app.models import BatchDispatchRequest, DecisionRequest
+from app.routers import schedule
 from app.services import merge_drafts
 from app.services.dispatch_pipeline import DispatchContext, DispatchPlan, commit_dispatch_plan
 
@@ -265,6 +269,76 @@ class DeferredDraftFilesTests(unittest.TestCase):
             committing.result(30)
         detail = merge_drafts.get_draft_detail(self.draft_id(self.second))["draft"]
         self.assertEqual(detail["files"][0]["preview_rows"][0]["carry_over"], 440)
+
+    def commit_first_while_someone_saves(self, status_when_saving):
+        """寫主檔途中有人儲存副檔：剛發料那張單的副檔不能被刪、也不能重複扣料。"""
+        expected = self.eager_then_defer(self.first)
+        draft_id = self.draft_id(self.first)
+        saving = []
+
+        def dispatch(*_args, **_kwargs):
+            self.write_main(40)  # 第一張單扣掉 60
+            db.update_order(self.first, status=status_when_saving)
+            # 給儲存足夠時間跑完；沒被擋住就會動到寫到一半的單
+            saving.append(pool.submit(merge_drafts.rebuild_merge_drafts, [self.second], sync_bom_files=False))
+            wait(saving, timeout=2)
+            db.update_order(self.first, status="dispatched")
+            return {"ok": True, "order_id": self.first, "merged_parts": 1}
+
+        plan = DispatchPlan(
+            main_path=str(self.main_path),
+            contexts=[DispatchContext(order=db.get_order(self.first), groups=[], all_components=[],
+                                      draft={"id": draft_id})],
+            preview={},
+            use_drafts=True,
+        )
+        with ThreadPoolExecutor(1) as pool:
+            commit_dispatch_plan(plan, backup_dir=str(self.directory), execute_dispatcher=dispatch,
+                                 snapshot_refresher=lambda _path: 0)
+            saving[0].result(30)
+
+        self.assertEqual((db.get_merge_draft(draft_id) or {}).get("status"), "committed")
+        entries, _ = merge_drafts.collect_merge_draft_download(draft_id)
+        self.assertEqual(self.cells(entries[0]["path"]), expected)
+        detail = merge_drafts.get_draft_detail(self.draft_id(self.second))["draft"]
+        self.assertEqual(detail["files"][0]["preview_rows"][0]["carry_over"], 40)
+
+    def test_save_after_main_saved_does_not_deduct_twice(self):
+        self.commit_first_while_someone_saves("merged")
+
+    def test_save_after_order_dispatched_does_not_delete_draft(self):
+        self.commit_first_while_someone_saves("dispatched")
+
+    def assert_request_waits_and_is_rejected(self, make_request):
+        """寫主檔進行中送出的請求要等它完成；那張單已發料就拒絕，什麼都不改。"""
+        self.defer()
+        draft_id = self.draft_id(self.first)
+        db.replace_order_supplements([self.first], {self.first: {"PART-1": 7}})
+        with ThreadPoolExecutor(1) as pool:
+            with merge_drafts._DRAFT_FILES_LOCK:  # 寫主檔進行中
+                waiting = pool.submit(make_request(draft_id))
+                self.assertFalse(wait([waiting], timeout=1).done)
+                db.update_order(self.first, status="dispatched")
+                db.mark_merge_draft_committed(draft_id)
+            with self.assertRaises(HTTPException):
+                waiting.result(30)
+        self.assertEqual((db.get_merge_draft(draft_id) or {}).get("status"), "committed")
+        self.assertEqual((db.get_order(self.first) or {}).get("status"), "dispatched")
+        self.assertEqual(db.get_order_supplements([self.first])[self.first], {"PART-1": 7})
+
+    def test_batch_save_waits_for_main_write(self):
+        self.assert_request_waits_and_is_rejected(lambda _draft_id: lambda: schedule._apply_batch_draft_updates(
+            BatchDispatchRequest(order_ids=[self.first], order_supplements={self.first: {"PART-1": 99}})))
+
+    def test_single_save_waits_for_main_write(self):
+        self.assert_request_waits_and_is_rejected(lambda draft_id: lambda: schedule.update_schedule_draft(
+            draft_id, DecisionRequest(supplements={"PART-1": 99})))
+
+    def test_delete_draft_waits_for_main_write(self):
+        self.assert_request_waits_and_is_rejected(lambda draft_id: lambda: schedule.delete_schedule_draft(draft_id))
+
+    def test_delete_order_waits_for_main_write(self):
+        self.assert_request_waits_and_is_rejected(lambda _draft_id: lambda: schedule.delete_order(self.first))
 
     def test_old_database_gets_new_column(self):
         with db.get_conn() as conn:

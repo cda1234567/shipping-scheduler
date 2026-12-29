@@ -469,7 +469,7 @@ async def list_bom_substitutions():
 
 
 @router.post("/bom/substitutions")
-async def create_bom_substitution(req: BomSubstitutionRuleRequest):
+def create_bom_substitution(req: BomSubstitutionRuleRequest):
     try:
         rule = db.save_bom_substitution_rule(req.dict())
     except ValueError as error:
@@ -483,7 +483,7 @@ async def create_bom_substitution(req: BomSubstitutionRuleRequest):
 
 
 @router.put("/bom/substitutions/{rule_id}")
-async def update_bom_substitution(rule_id: int, req: BomSubstitutionRuleRequest):
+def update_bom_substitution(rule_id: int, req: BomSubstitutionRuleRequest):
     try:
         rule = db.save_bom_substitution_rule(req.dict(), rule_id=rule_id)
     except ValueError as error:
@@ -497,7 +497,7 @@ async def update_bom_substitution(rule_id: int, req: BomSubstitutionRuleRequest)
 
 
 @router.delete("/bom/substitutions/{rule_id}")
-async def end_bom_substitution(rule_id: int):
+def end_bom_substitution(rule_id: int):
     rule = db.get_bom_substitution_rule(rule_id)
     if not rule or not db.end_bom_substitution_rule(rule_id):
         raise HTTPException(404, "找不到進行中的替代設定")
@@ -528,7 +528,7 @@ def _get_order_rule_demand(order: dict, rule: dict) -> float:
 
 
 @router.put("/bom/substitutions/{rule_id}/orders/{order_id}")
-async def set_order_substitution_allocation(
+def set_order_substitution_allocation(
     rule_id: int,
     order_id: int,
     req: OrderSubstitutionAllocationRequest,
@@ -558,7 +558,7 @@ async def set_order_substitution_allocation(
 
 
 @router.delete("/bom/substitutions/{rule_id}/orders/{order_id}")
-async def clear_order_substitution_allocation(rule_id: int, order_id: int):
+def clear_order_substitution_allocation(rule_id: int, order_id: int):
     db.delete_order_substitution_allocation(order_id, rule_id)
     _refresh_substitution_drafts()
     return {"ok": True}
