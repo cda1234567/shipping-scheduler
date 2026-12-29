@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import threading
@@ -9,6 +10,7 @@ from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote
 
+import openpyxl
 from openpyxl.styles.numbers import is_date_format
 from openpyxl.utils import get_column_letter, range_boundaries
 
@@ -59,9 +61,10 @@ def get_main_preview_json_bytes(
             _response_cache.move_to_end(key)
             return cached
 
-    preview = dict(read_live_main_preview(path, sheet_name=sheet_name))
     if compact:
-        preview = _compact_preview(preview)
+        preview = _read_compact_preview(path_obj, stat, sheet_name)
+    else:
+        preview = dict(read_live_main_preview(path, sheet_name=sheet_name))
     preview.update(extra or {})
     body = json.dumps(preview, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
 
@@ -78,20 +81,85 @@ def clear_main_preview_response_cache() -> None:
         _response_cache.clear()
 
 
-def _compact_preview(preview: dict) -> dict:
-    """前端用：省略沒有值、也不是合併儲存格的空白格（約佔 9 成），其餘欄位原樣保留。"""
-    sheet = dict(preview["sheet"])
-    sheet["rows"] = [
-        {
-            **row,
-            "cells": [
-                c for c in row["cells"]
-                if c.get("value") not in ("", None) or "rowspan" in c or "colspan" in c
+def _read_compact_preview(path: Path, stat: os.stat_result, sheet_name: str | None) -> dict:
+    """前端用：只有有值的格子與負數標記，不含樣式、欄寬、合併格（畫面用不到）。"""
+    if is_xls(str(path)):
+        return _values_only(read_live_main_preview(str(path), sheet_name=sheet_name))
+    preview = _read_values_cached(str(path), stat.st_mtime_ns, stat.st_size, str(sheet_name or "").strip())
+    return _exclude_archived_columns(preview)
+
+
+def _values_only(preview: dict) -> dict:
+    sheet = preview["sheet"]
+    return {
+        "sheet_names": preview["sheet_names"],
+        "selected_sheet": preview["selected_sheet"],
+        "compact": True,
+        "sheet": {
+            **{key: sheet[key] for key in ("name", "row_count", "col_count")},
+            "columns": [{"index": c["index"], "letter": c["letter"]} for c in sheet["columns"]],
+            "rows": [
+                {
+                    "index": row["index"],
+                    "cells": [
+                        {key: c[key] for key in ("col", "value", "negative") if key in c}
+                        for c in row["cells"] if c["value"] != ""
+                    ],
+                }
+                for row in sheet["rows"]
             ],
+        },
+    }
+
+
+@lru_cache(maxsize=4)
+def _read_values_cached(path: str, modified_ns: int, size: int, requested_sheet: str) -> dict:
+    # 先整份讀進記憶體：解析期間不佔住主檔，存檔換檔不受影響
+    source = io.BytesIO(Path(path).read_bytes())
+    workbook = openpyxl.load_workbook(source, read_only=True, data_only=True)
+    try:
+        sheet_names = list(workbook.sheetnames)
+        if not sheet_names:
+            raise ValueError("Workbook has no sheets")
+        worksheet = workbook[requested_sheet] if requested_sheet in sheet_names else workbook.active
+        # 檔案自己寫的範圍可能過時，會漏讀後面的格子；改成依實際內容
+        worksheet.reset_dimensions()
+        rows: list[dict] = []
+        row_count = col_count = 1
+        for row_idx, row in enumerate(worksheet.iter_rows(), start=1):
+            if row:
+                row_count = row_idx
+                col_count = max(col_count, len(row))
+            cells: list[dict] = []
+            for col_idx, cell in enumerate(row, start=1):
+                value = cell.value
+                if value is None:
+                    continue
+                text = _format_cell_value(value, cell.number_format)
+                if text == "":
+                    continue
+                payload = {"col": col_idx, "value": text}
+                if _is_negative_number(value):
+                    payload["negative"] = True
+                cells.append(payload)
+            rows.append({"index": row_idx, "cells": cells})
+        return {
+            "sheet_names": sheet_names,
+            "selected_sheet": worksheet.title,
+            "compact": True,
+            "sheet": {
+                "name": worksheet.title,
+                "row_count": row_count,
+                "col_count": col_count,
+                "columns": [
+                    {"index": col_idx, "letter": get_column_letter(col_idx)}
+                    for col_idx in range(1, col_count + 1)
+                ],
+                "rows": rows[:row_count],
+            },
         }
-        for row in sheet["rows"]
-    ]
-    return {**preview, "sheet": sheet, "compact": True}
+    finally:
+        workbook.close()
 
 
 def read_live_main_preview(path: str, sheet_name: str | None = None) -> dict:
@@ -118,8 +186,9 @@ def _exclude_archived_columns(preview: dict) -> dict:
     sheet = preview["sheet"]
     headers = {c["col"]: str(c.get("value") or "").strip() for r in sheet["rows"] if r["index"] == 1 for c in r["cells"]}
     hidden = set()
-    for col, code in headers.items():
-        key = (code, headers.get(col + 1, ""))
+    for col in range(1, sheet["col_count"] + 1):
+        # 精簡預覽沒有空白格，空白單號也要比對
+        key = (headers.get(col, ""), headers.get(col + 1, ""))
         if key in archived_keys and key not in active_keys:
             hidden.update((col, col + 1, col + 2))
     result = {**preview, "sheet": {**sheet}}

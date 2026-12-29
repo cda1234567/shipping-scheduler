@@ -427,6 +427,7 @@ function mountLuckysheet(payload) {
         _luckyMounted = true;
         _suppressNextHook = false;
         applyHeaderWrapFormat(colCount);
+        bindClearCell();
         // Luckysheet 固定 setTimeout 500ms 才拿掉白色 loading 遮罩；表格此時已畫好，直接移除
         document.getElementById("luckysheetloadingdata")?.remove();
         // 鍵盤左推到凍結邊界時，畫面跟著往左捲（避免 cursor 被凍結 A/B 欄壓住）
@@ -522,6 +523,26 @@ function applyHeaderWrapFormat(colCount) {
   } catch (err) {
     console.error("[main_preview_v2] apply header wrap failed", err);
   }
+}
+
+// Delete、Backspace、右鍵「清除內容」都走這個選單項；Luckysheet 原本只清畫面、不觸發 cellUpdated，
+// 主檔不會變。改用 setCellValue 清空，才會跟一般修改一樣存檔。
+function bindClearCell() {
+  window.jQuery?.("#luckysheet-delete-text").off("click").on("click", () => {
+    window.jQuery("#luckysheet-rightclick-menu").hide();
+    document.getElementById("main-preview-v2-stage")?.focus(); // 選單收起後方向鍵才能繼續用
+    const ranges = window.luckysheet.getRange?.() || [];
+    if (ranges.length === 0) return;
+    const { row, column } = ranges[0];
+    if (ranges.length > 1 || row[0] !== row[1] || column[0] !== column[1]) {
+      showToast("一次只能清空一格，請只選一格再按 Delete", "error");
+      return;
+    }
+    const cell = window.luckysheet.getluckysheetfile?.()[0]?.data?.[row[0]]?.[column[0]];
+    if (cellText(cell) === "") return;
+    // 長標題的換行文字存在 ct，要一起清，否則畫面還留著舊標題
+    window.luckysheet.setCellValue(row[0], column[0], { v: "", m: "", ct: { fa: "General", t: "g" } });
+  });
 }
 
 function bindFrozenBoundaryKeyboardScroll() {

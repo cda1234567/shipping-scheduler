@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import tempfile
 import unittest
+import zipfile
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -279,6 +282,15 @@ class MainNegativeRedTests(unittest.TestCase):
         # affected_cells：setCellValue 連字色一起設（黑字也明確設）
         self.assertIn("{ v: nextValue, fc: fontColorForValue(nextValue) },", hook)
 
+    def test_frontend_clear_cell_goes_through_save_hook(self):
+        source = (Path(__file__).resolve().parents[1] / "static" / "modules" / "main_preview_v2.js").read_text(encoding="utf-8")
+        clear = source[source.index("function bindClearCell()"):source.index("function bindFrozenBoundaryKeyboardScroll()")]
+        # Luckysheet 自己的清除不觸發 cellUpdated；要換掉它並用 setCellValue 才會存檔
+        self.assertIn('"#luckysheet-delete-text").off("click").on("click"', clear)
+        self.assertIn('setCellValue(row[0], column[0], { v: "", m: "", ct:', clear)
+        created = source[source.index("workbookCreateAfter: function"):]
+        self.assertIn("bindClearCell();", created[:600])
+
     def test_frontend_tab_activation_uses_file_version(self):
         source = (Path(__file__).resolve().parents[1] / "static" / "modules" / "main_preview_v2.js").read_text(encoding="utf-8")
         activated = source[source.index("export async function onMainPreviewV2TabActivated"):source.index("export async function refreshMainPreviewV2")]
@@ -326,19 +338,66 @@ class MainPreviewSpeedupTests(unittest.TestCase):
             "main_loaded_at": "2026-11-13T12:00:00",
         }.get(key, default)
 
-    def test_compact_drops_only_empty_cells(self):
+    def test_compact_has_same_values_without_styles(self):
         full = self.client.get("/api/main-file/preview").json()
         compact = self.client.get("/api/main-file/preview?compact=1").json()
         self.assertNotIn("compact", full)
         self.assertTrue(compact.pop("compact"))
-        expected = {k: v for k, v in full.items() if k != "sheet"}
+        expected = {k: v for k, v in full.items() if k not in ("sheet", "style_preserved", "cache_version")}
         self.assertEqual({k: v for k, v in compact.items() if k != "sheet"}, expected)
         for full_row, compact_row in zip(full["sheet"]["rows"], compact["sheet"]["rows"]):
             self.assertEqual(
                 compact_row["cells"],
-                [c for c in full_row["cells"] if c["value"] != "" or "rowspan" in c or "colspan" in c],
+                [
+                    {k: v for k, v in c.items() if k in ("col", "value", "negative")}
+                    for c in full_row["cells"] if c["value"] != ""
+                ],
             )
-        self.assertEqual(full["sheet"]["columns"], compact["sheet"]["columns"])
+        self.assertEqual(len(full["sheet"]["rows"]), len(compact["sheet"]["rows"]))
+        for key in ("name", "row_count", "col_count"):
+            self.assertEqual(full["sheet"][key], compact["sheet"][key])
+
+    def test_compact_formats_values_like_full_preview(self):
+        wb = openpyxl.load_workbook(self.main_path)
+        ws = wb.worksheets[0]
+        for col, (value, number_format) in enumerate([
+            (1234567.5, "#,##0.00"), (0.125, "0.0%"), (datetime(2026, 12, 30, 8, 5), "yyyy/mm/dd"),
+            (True, "General"), ("007", "@"), ("  ", "General"), (-0.5, "0.0"), (1 / 3, "General"),
+        ], start=1):
+            ws.cell(row=6, column=col, value=value).number_format = number_format
+        wb.save(self.main_path)
+        wb.close()
+        full = self.client.get("/api/main-file/preview").json()["sheet"]["rows"][5]["cells"]
+        compact = self.client.get("/api/main-file/preview?compact=1").json()["sheet"]["rows"][5]["cells"]
+        self.assertEqual(len(compact), 8)
+        self.assertEqual(
+            [(c["col"], c["value"], c.get("negative")) for c in compact],
+            [(c["col"], c["value"], c.get("negative")) for c in full if c["value"] != ""],
+        )
+
+    def test_compact_reads_cells_outside_a_stale_dimension(self):
+        with zipfile.ZipFile(self.main_path) as archive:
+            parts = {name: archive.read(name) for name in archive.namelist()}
+        sheet_part = "xl/worksheets/sheet1.xml"
+        parts[sheet_part], replaced = re.subn(rb'<dimension ref="[^"]+"', b'<dimension ref="A1:B1"', parts[sheet_part])
+        self.assertEqual(replaced, 1)
+        with zipfile.ZipFile(self.main_path, "w") as archive:
+            for name, data in parts.items():
+                archive.writestr(name, data)
+        sheet = self.client.get("/api/main-file/preview?compact=1").json()["sheet"]
+        cells = {(row["index"], c["col"]): c["value"] for row in sheet["rows"] for c in row["cells"]}
+        self.assertEqual(cells[(2, 5)], "-5")
+
+    def test_compact_supports_xls(self):
+        converted = openpyxl.load_workbook(self.main_path, data_only=True)
+        expected = self.client.get("/api/main-file/preview?compact=1").json()["sheet"]["rows"]
+        self.main_path = self.main_path.with_suffix(".xls")
+        self.main_path.write_bytes(b"xls")
+        with patch("app.services.main_preview.open_workbook_any", return_value=converted):
+            response = self.client.get("/api/main-file/preview?compact=1")
+        self.assertEqual(response.status_code, 200)
+        values = lambda rows: [[(c["col"], c["value"]) for c in row["cells"]] for row in rows]
+        self.assertEqual(values(response.json()["sheet"]["rows"]), values(expected))
 
     def test_meta_returns_loaded_at_and_file_version(self):
         response = self.client.get("/api/main-file/preview?meta=1")

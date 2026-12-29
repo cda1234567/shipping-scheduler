@@ -169,6 +169,17 @@ class OrderArchiveTests(unittest.TestCase):
         self.assertEqual([c['index'] for c in result['sheet']['columns']], [4, 5, 6])
         self.assertEqual(preview['sheet']['col_count'], 6)
 
+    def test_preview_hides_archived_columns_with_blank_code(self):
+        from app.services.main_preview import _exclude_archived_columns
+        # 精簡預覽省略空白格，第 1 欄的空白單號不會出現在 cells 裡
+        cells = [{'col': 2, 'value': 'PO'}, {'col': 3, 'value': 'MODEL'}, {'col': 4, 'value': '11-5'}, {'col': 5, 'value': 'NEW'}]
+        preview = {'sheet': {'columns': [{'index': i} for i in range(1, 7)], 'col_count': 6,
+                            'rows': [{'index': 1, 'cells': cells}]}}
+        with patch('app.services.main_preview.db.list_archived_orders', return_value=[{'code': '', 'po_number': 'PO'}]), \
+                patch('app.services.main_preview.db.get_orders', return_value=[]):
+            result = _exclude_archived_columns(preview)
+        self.assertEqual([c['index'] for c in result['sheet']['columns']], [4, 5, 6])
+
     def test_unarchive_requires_existing_edit_auth(self):
         with patch.dict(os.environ):
             os.environ.pop("PYTEST_CURRENT_TEST", None)
