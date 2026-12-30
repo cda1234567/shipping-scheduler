@@ -23,6 +23,7 @@ from ..services.edit_auth import (
 )
 from ..services import db_backup
 from ..services.local_time import local_now
+from ..services.main_file_lock import serialized_main_file_write
 from ..services.server_downloads import is_server_download_available, user_download_file_response
 from ..services.st_package_breakdowns import (
     build_missing_moq_package_rows,
@@ -31,6 +32,7 @@ from ..services.st_package_breakdowns import (
 from ..services import erp_stock, st_erp_sync
 from ..services.st_inventory import ST_SOURCE_EXCEL, ST_SOURCE_ERP, apply_st_inventory_snapshot, parse_st_inventory_file
 from ..version_info import get_app_meta
+from .main_file import invalidate_main_data_cache
 
 router = APIRouter()
 
@@ -206,13 +208,15 @@ async def run_database_backup():
 
 
 @router.post("/system/db-backups/restore")
-async def restore_database_backup(req: DatabaseBackupRestoreRequest):
+@serialized_main_file_write  # 寫主檔或盤點提交到一半時不能換掉資料庫
+def restore_database_backup(req: DatabaseBackupRestoreRequest):
     try:
         result = db_backup.restore_database_backup(req.backup_name)
     except FileNotFoundError as error:
         raise HTTPException(404, str(error)) from error
     except Exception as error:
         raise HTTPException(500, f"還原資料庫備份失敗：{error}") from error
+    invalidate_main_data_cache()  # 主檔沒變但庫存快照換了，不清的話頁面會一直顯示還原前的庫存
     return {"ok": True, "requires_reload": True, **result}
 
 

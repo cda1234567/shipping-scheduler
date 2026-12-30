@@ -172,19 +172,27 @@ def undo_main_count(session_id: int, token: str) -> dict:
     from .st_reconcile import _restore_main_from_backup
     from ..routers.main_file import invalidate_main_data_cache
     main, safety, replaced = None, None, False
+
+    def verified(conn) -> tuple[dict, Path]:
+        item, receipt, backup = _inspect(session_id, conn)
+        if not item['can_undo']:
+            raise ValueError(item['reason'])
+        if not token or not hmac.compare_digest(token, item['token']):
+            raise ValueError('盤點或主檔狀態已變更，請重新整理後再撤回')
+        return receipt, backup
+
     try:
+        # 讀 Excel 要好幾秒，先在交易外做完；否則其他人這段時間都不能存資料
+        with db.get_conn() as conn:
+            receipt, backup = verified(conn)
+        stock, moq = read_stock(str(backup)), read_moq(str(backup))
+        if not stock:
+            raise ValueError('盤點備份無法讀取有效庫存，未寫入任何資料')
+        safety = Path(backup_main_file(receipt['main_path'], str(BACKUP_DIR)))
         with db.get_conn() as conn:
             conn.execute('BEGIN IMMEDIATE')
-            item, receipt, backup = _inspect(session_id, conn)
-            if not item['can_undo']:
-                raise ValueError(item['reason'])
-            if not token or not hmac.compare_digest(token, item['token']):
-                raise ValueError('盤點或主檔狀態已變更，請重新整理後再撤回')
+            receipt, backup = verified(conn)  # 等待期間可能有變動，交易內再核對一次
             main = Path(receipt['main_path'])
-            stock, moq = read_stock(str(backup)), read_moq(str(backup))
-            if not stock:
-                raise ValueError('盤點備份無法讀取有效庫存，未寫入任何資料')
-            safety = Path(backup_main_file(str(main), str(BACKUP_DIR)))
             if _sha(main) != receipt['main_sha256'] or _sha(backup) != receipt['backup_sha256']:
                 raise ValueError('備份期間主檔已變更，未執行撤回')
             _restore_main_from_backup(str(backup), str(main))

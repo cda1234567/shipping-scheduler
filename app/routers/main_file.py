@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import threading
 import uuid
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -96,14 +97,31 @@ def _backup_and_update_vendor(main_path: str, part_number: str, vendor: str) -> 
 
 
 # ── In-memory cache for main-file/data (avoids re-reading xlsx every request) ─
-_main_data_cache: dict | None = None
-_main_data_cache_mtime: float = 0.0
+# 存成 (版本, 主檔 mtime, 回應)。每次清快取都換新版本：讀到一半時資料變了，
+# 讀出來的那份版本對不上，不會被當成最新的留給後面的人。
+_main_data_cache: tuple[object, float, dict] | None = None
+_main_data_version = object()
+_main_data_load_lock = threading.Lock()  # 快取失效時只讓一個人讀 Excel，其他人等結果
 
 
 def invalidate_main_data_cache():
-    global _main_data_cache, _main_data_cache_mtime
+    global _main_data_cache, _main_data_version
+    _main_data_version = object()
     _main_data_cache = None
-    _main_data_cache_mtime = 0.0
+
+
+def _cached_main_data(mtime: float) -> dict | None:
+    cached = _main_data_cache
+    if cached is None or cached[0] is not _main_data_version or cached[1] != mtime:
+        return None
+    return cached[2]
+
+
+def _main_file_mtime(main_path: str) -> float:
+    try:
+        return Path(main_path).stat().st_mtime
+    except OSError:
+        return 0.0
 
 
 def _repair_legacy_snapshot_if_needed(main_path: str, snapshot: dict[str, dict]) -> dict[str, dict]:
@@ -208,21 +226,28 @@ async def download_rollover_archive(period_id: int, request: Request):
 
 
 @router.get("/main-file/data")
-async def get_main_data():
+def get_main_data():
     """回傳主檔庫存與 MOQ（帶 mtime 快取，主檔未變時直接回傳）。"""
-    global _main_data_cache, _main_data_cache_mtime
-
     main_path = db.get_setting("main_file_path")
     if not main_path or not Path(main_path).exists():
         raise HTTPException(404, "找不到主檔")
 
-    try:
-        current_mtime = Path(main_path).stat().st_mtime
-    except OSError:
-        current_mtime = 0.0
+    cached = _cached_main_data(_main_file_mtime(main_path))
+    if cached is not None:
+        return cached
+    with _main_data_load_lock:
+        return _load_main_data()
 
-    if _main_data_cache is not None and current_mtime == _main_data_cache_mtime:
-        return _main_data_cache
+
+def _load_main_data() -> dict:
+    global _main_data_cache
+
+    version = _main_data_version
+    main_path = db.get_setting("main_file_path")
+    current_mtime = _main_file_mtime(main_path)
+    cached = _cached_main_data(current_mtime)
+    if cached is not None:
+        return cached
 
     try:
         live_stock = read_stock(main_path)
@@ -258,8 +283,7 @@ async def get_main_data():
         "filename": db.get_setting("main_filename") or Path(main_path).name,
         "has_snapshot": bool(snapshot),
     }
-    _main_data_cache = result
-    _main_data_cache_mtime = current_mtime
+    _main_data_cache = (version, current_mtime, result)
     return result
 
 

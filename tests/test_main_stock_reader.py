@@ -99,7 +99,6 @@ class MainStockReaderTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), original_bytes)
 
     def test_main_data_reports_unreadable_stock_instead_of_using_snapshot(self):
-        import asyncio
         from fastapi import HTTPException
         from app.routers import main_file
 
@@ -113,7 +112,7 @@ class MainStockReaderTests(unittest.TestCase):
                      "PART": {"stock_qty": 100, "moq": 100},
                  }) as get_snapshot:
                 with self.assertRaises(HTTPException) as raised:
-                    asyncio.run(main_file.get_main_data())
+                    main_file.get_main_data()
             self.assertEqual(raised.exception.status_code, 422)
             self.assertIn("主檔庫存讀取失敗", raised.exception.detail)
             self.assertIn("PART", raised.exception.detail)

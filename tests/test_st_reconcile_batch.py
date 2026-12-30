@@ -5,19 +5,24 @@ import hashlib
 import io
 import json
 import sqlite3
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+import httpx
 from fastapi import FastAPI, HTTPException, UploadFile
 from fastapi.testclient import TestClient
 from openpyxl import Workbook, load_workbook
 
 from app import database as db
+from app.models import InventoryCountStartRequest
+from app.routers import main_file
 from app.routers import reconcile as reconcile_router
-from app.services import st_reconcile
+from app.services import main_file_lock, st_reconcile
 from app.services.main_reader import read_batch_stock, read_stock
 from app.services.st_reconcile import (
     StaleReconcilePreviewError,
@@ -352,6 +357,177 @@ class BatchReconcileTests(unittest.TestCase):
         item = self.undo_options()[0]
         with patch.object(count_undo, 'BACKUP_DIR', Path(self.tmp.name) / 'backups'):
             return count_undo.undo_main_count(item['session_id'], token or item['token'])
+
+    def disk_db(self):
+        """改用真的資料庫檔案，才測得到多人同時存取。"""
+        path = Path(self.tmp.name) / 'disk.db'
+        target = sqlite3.connect(path)
+        self.conn.backup(target)
+        target.close()
+
+        @contextmanager
+        def connection():
+            conn = sqlite3.connect(path, timeout=1)
+            conn.row_factory = sqlite3.Row
+            try:
+                with conn:
+                    yield conn
+            finally:
+                conn.close()
+
+        patcher = patch.object(db, 'get_conn', connection)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def requests_during_main_write(self, *requests):
+        """寫主檔期間送出 requests，回傳 (期間其他頁面是否有回應, 各 request 的回應)。"""
+        app = FastAPI()
+        app.include_router(reconcile_router.router)
+        locked, release = threading.Event(), threading.Event()
+
+        def write_main():
+            with main_file_lock._MAIN_FILE_WRITE_LOCK:
+                locked.set()
+                release.wait(5)  # 網站若被卡住，5 秒後放行，讓測試失敗而不是停住
+
+        async def run():
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+                waiting = [asyncio.create_task(client.request(**request)) for request in requests]
+                await asyncio.sleep(0.5)
+                other_page = await client.get('/reconcile/st/session')
+                responsive = other_page.status_code == 200 and not release.is_set() and writer.is_alive()
+                self.assertFalse(any(task.done() for task in waiting), '應該排隊等寫主檔')
+                release.set()
+                return responsive, [await task for task in waiting]
+
+        writer = threading.Thread(target=write_main)
+        writer.start()
+        self.assertTrue(locked.wait(5))
+        try:
+            return asyncio.run(run())
+        finally:
+            release.set()
+            writer.join()
+
+    def commit_request(self):
+        return dict(
+            method='POST', url='/reconcile/st/commit',
+            data={'cutoff_batch_code': '9-12', 'part_numbers': ['EC-20128A-TAB'],
+                  'preview_token': self.preview()['preview_token']},
+            files={'file': (self.count.name, self.count.read_bytes())},
+        )
+
+    def test_count_commit_waits_for_main_write_without_blocking_site(self):
+        self.disk_db()
+        request = self.commit_request()
+        with patch.object(reconcile_router, '_resolve_cutoff', return_value=('2026-09-19T10:00:00', '9-12')):
+            responsive, responses = self.requests_during_main_write(request, request)
+        self.assertTrue(responsive, '盤點提交等寫主檔時，其他頁面要能用')
+        # 連送兩次只會寫入一次
+        self.assertEqual(sorted(response.status_code for response in responses), [200, 409])
+        self.assertEqual(read_stock(str(self.main))['EC-20128A-TAB'], 626)
+
+    def test_count_undo_waits_for_main_write_without_blocking_site(self):
+        from app.services import count_undo
+        self.disk_db()
+        before = self.file_hash(self.main)
+        self.commit(parts=['EC-20128A-TAB'])
+        item = self.undo_options()[0]
+        with patch.object(count_undo, 'BACKUP_DIR', Path(self.tmp.name) / 'backups'):
+            responsive, responses = self.requests_during_main_write(dict(
+                method='POST', url=f"/reconcile/st/count-undo/{item['session_id']}", json={'token': item['token']}))
+        self.assertTrue(responsive, '盤點復原等寫主檔時，其他頁面要能用')
+        self.assertEqual(responses[0].status_code, 200)
+        self.assertEqual(self.file_hash(self.main), before)
+
+    def test_count_cancel_waits_for_main_write(self):
+        self.disk_db()
+        responsive, responses = self.requests_during_main_write(
+            dict(method='POST', url='/reconcile/st/session/cancel'))
+        self.assertTrue(responsive)
+        self.assertTrue(responses[0].json()['cancelled'])
+
+    def test_count_start_takes_effect_during_main_write(self):
+        self.disk_db()
+        reconcile_router.cancel_st_inventory_count_session()
+        with ThreadPoolExecutor(1) as pool, main_file_lock._MAIN_FILE_WRITE_LOCK:
+            started = pool.submit(reconcile_router.start_st_inventory_count_session,
+                                  InventoryCountStartRequest(cutoff_date='2026-09-19'))
+            self.assertTrue(started.result(5)['ok'])  # 排隊的話，等待期間還會有新的庫存異動進來
+            self.assertIsNotNone(db.get_active_inventory_count_session('st'))
+
+    def test_simultaneous_starts_create_one_session(self):
+        self.disk_db()
+        reconcile_router.cancel_st_inventory_count_session()
+        barrier = threading.Barrier(4)
+
+        def start(day):
+            barrier.wait(5)
+            return db.start_inventory_count_session(cutoff_at=f'2026-09-{day}')
+
+        with ThreadPoolExecutor(4) as pool:
+            sessions = list(pool.map(start, range(16, 20)))
+        self.assertEqual(len({session['id'] for session in sessions}), 1)
+        self.assertEqual(len({session['cutoff_at'] for session in sessions}), 1)
+
+    def test_page_opened_during_count_commit_does_not_keep_old_stock(self):
+        self.disk_db()
+        main_file.invalidate_main_data_cache()
+        self.addCleanup(main_file.invalidate_main_data_cache)
+        refresh = st_reconcile.refresh_snapshot_from_main
+        reading, finish = threading.Event(), threading.Event()
+        read_vendors = main_file.read_vendors
+
+        def slow_read(path):
+            reading.set()
+            finish.wait(5)
+            return read_vendors(path)
+
+        with ThreadPoolExecutor(1) as pool, patch.object(main_file, 'read_vendors', slow_read):
+            pages = []
+
+            def refresh_while_page_loads(path):
+                pages.append(pool.submit(main_file.get_main_data))  # 主檔已換新、快照還是舊的
+                self.assertTrue(reading.wait(5))
+                return refresh(path)
+
+            with patch.object(st_reconcile, 'refresh_snapshot_from_main', refresh_while_page_loads):
+                self.commit(parts=['EC-20128A-TAB'])
+            finish.set()
+            self.assertEqual(pages[0].result(5)['stock']['EC-20128A-TAB'], 635)
+            data = main_file.get_main_data()
+        self.assertEqual(data['stock']['EC-20128A-TAB'], 626)
+        self.assertIs(main_file.get_main_data(), data)  # 沒有變動時仍然用快取
+
+    def test_others_can_save_while_undo_reads_backup(self):
+        from app.services import count_undo
+        self.disk_db()
+        self.commit(parts=['EC-20128A-TAB'])
+
+        def read_and_save(path):
+            db.set_setting('saved_by_other', 'yes')  # 資料庫被鎖住時會失敗
+            return read_stock(path)
+
+        with patch.object(count_undo, 'read_stock', read_and_save):
+            self.assertTrue(self.undo_count()['ok'])
+        self.assertEqual(db.get_setting('saved_by_other'), 'yes')
+
+    def test_undo_rechecks_records_added_while_reading_backup(self):
+        from app.services import count_undo
+        self.disk_db()
+        self.commit(parts=['EC-20128A-TAB'])
+        after_count = self.file_hash(self.main)
+
+        def read_and_add_defective(path):
+            with db.get_conn() as conn:
+                conn.execute("INSERT INTO defective_records(part_number,defective_qty,status,created_at) "
+                             "VALUES('EC-20128A-TAB',1,'open','2026-09-25T00:00:00')")
+            return read_stock(path)
+
+        with patch.object(count_undo, 'read_stock', read_and_add_defective), self.assertRaisesRegex(ValueError, '紀錄已有異動'):
+            self.undo_count()
+        self.assertEqual(self.file_hash(self.main), after_count)
 
     def test_undo_restores_main_snapshot_and_effective_history_not_database(self):
         from app.services.inventory_restore_guard import get_count_absorbed_record_ids, ensure_defective_replay_allowed, ensure_dispatch_rollback_allowed
@@ -850,7 +1026,7 @@ class BatchReconcileTests(unittest.TestCase):
             for endpoint in (reconcile_router.preview_st_reconcile, reconcile_router.commit_st_reconcile):
                 upload = UploadFile(filename=self.count.name, file=io.BytesIO(self.count.read_bytes()))
                 with self.subTest(raw=raw, endpoint=endpoint.__name__), self.assertRaises(HTTPException) as raised:
-                    asyncio.run(endpoint(file=upload, part_mappings=raw))
+                    endpoint(file=upload, part_mappings=raw)
                 self.assertEqual(raised.exception.status_code, 400)
                 self.assertEqual(upload.file.tell(), 0)
 
@@ -1026,12 +1202,12 @@ class BatchReconcileTests(unittest.TestCase):
         upload = UploadFile(filename=self.count.name, file=io.BytesIO(self.count.read_bytes()))
         with patch.object(reconcile_router, '_resolve_cutoff', return_value=('2026-09-19T10:00:00', '9-12')):
             with self.assertRaises(HTTPException) as raised:
-                asyncio.run(reconcile_router.commit_st_reconcile(
+                reconcile_router.commit_st_reconcile(
                     cutoff_batch_code='9-12',
                     file=upload,
                     part_numbers=None,
                     preview_token='token',
-                ))
+                )
         self.assertEqual(raised.exception.status_code, 400)
         self.assertIn('至少勾選', raised.exception.detail)
 
@@ -1048,12 +1224,12 @@ class BatchReconcileTests(unittest.TestCase):
             patch.object(db, 'log_activity', side_effect=RuntimeError('log failed')),
             patch.object(reconcile_router.log, 'exception'),
         ):
-            result = asyncio.run(reconcile_router.commit_st_reconcile(
+            result = reconcile_router.commit_st_reconcile(
                 cutoff_batch_code='9-12',
                 file=upload,
                 part_numbers=['EC-20128A-TAB'],
                 preview_token='token',
-            ))
+            )
         self.assertEqual(result, expected)
 
     def test_api_stale_preview_returns_409(self):
@@ -1067,12 +1243,12 @@ class BatchReconcileTests(unittest.TestCase):
             ),
         ):
             with self.assertRaises(HTTPException) as raised:
-                asyncio.run(reconcile_router.commit_st_reconcile(
+                reconcile_router.commit_st_reconcile(
                     cutoff_batch_code='9-12',
                     file=upload,
                     part_numbers=['EC-20128A-TAB'],
                     preview_token='token',
-                ))
+                )
         self.assertEqual(raised.exception.status_code, 409)
         self.assertIn('重新試算', raised.exception.detail)
 
@@ -1088,12 +1264,12 @@ class BatchReconcileTests(unittest.TestCase):
             patch.object(reconcile_router, 'commit_st_reconcile_stop_loss', return_value=expected) as commit_mock,
             patch.object(db, 'log_activity'),
         ):
-            result = asyncio.run(reconcile_router.commit_st_reconcile(
+            result = reconcile_router.commit_st_reconcile(
                 cutoff_date='2026-09-19',
                 file=upload,
                 part_numbers=['EC-20128A-TAB'],
                 preview_token='',
-            ))
+            )
         self.assertEqual(result, expected)
         self.assertEqual(commit_mock.call_args.kwargs['preview_token'], '')
 

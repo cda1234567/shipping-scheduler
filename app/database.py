@@ -1626,16 +1626,20 @@ def get_active_inventory_count_session(scope: str = "st") -> dict | None:
 
 def start_inventory_count_session(*, cutoff_at: str, cutoff_code: str = "", scope: str = "st") -> dict:
     normalized_scope = str(scope or "st").strip() or "st"
-    existing = get_active_inventory_count_session(normalized_scope)
-    if existing:
-        return existing
     now = _now()
     with get_conn() as conn:
+        # 檢查和新增在同一句做完，兩個人同時按開始也只會有一筆進行中的盤點
         cur = conn.execute(
             "INSERT INTO inventory_count_sessions(scope, cutoff_code, cutoff_at, status, started_at) "
-            "VALUES(?,?,?,'active',?)",
-            (normalized_scope, str(cutoff_code or "").strip(), str(cutoff_at or "").strip(), now),
+            "SELECT ?,?,?,'active',? WHERE NOT EXISTS "
+            "(SELECT 1 FROM inventory_count_sessions WHERE scope=? AND status='active')",
+            (normalized_scope, str(cutoff_code or "").strip(), str(cutoff_at or "").strip(), now, normalized_scope),
         )
+        if not cur.rowcount:
+            return dict(conn.execute(
+                "SELECT * FROM inventory_count_sessions WHERE scope=? AND status='active' ORDER BY id DESC LIMIT 1",
+                (normalized_scope,),
+            ).fetchone())
         session_id = int(cur.lastrowid)
     return {
         "id": session_id,

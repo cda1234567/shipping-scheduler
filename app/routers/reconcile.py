@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from .. import database as db
 from ..config import DATA_DIR
 from ..models import InventoryCountStartRequest
+from ..services.main_file_lock import serialized_main_file_write
 from ..services.st_reconcile import (
     StaleReconcilePreviewError,
     build_st_reconcile_preview,
@@ -21,6 +22,9 @@ from ..services.st_reconcile import (
     resolve_cutoff_batch,
 )
 
+# 端點都用 def（在工作執行緒跑）：讀寫主檔要好幾秒，用 async def 會卡住整個網站。
+# 提交、取消、復原再加主檔鎖，和寫主檔、改儲存格排隊，也避免同一次盤點連送兩次。
+# 開始盤點不能排隊：要立刻生效，等待期間才不會有新的庫存異動進來。
 router = APIRouter()
 log = logging.getLogger(__name__)
 
@@ -53,7 +57,7 @@ def _resolve_cutoff(cutoff_date: str | None, cutoff_batch_code: str | None) -> t
 
 
 @router.get("/reconcile/st/cutoff-options")
-async def get_st_reconcile_cutoff_options():
+def get_st_reconcile_cutoff_options():
     options = db.get_st_reconcile_cutoff_batch_options()
     return {
         "options": [
@@ -68,12 +72,12 @@ async def get_st_reconcile_cutoff_options():
 
 
 @router.get("/reconcile/st/session")
-async def get_st_inventory_count_session():
+def get_st_inventory_count_session():
     return {"active": db.get_active_inventory_count_session("st")}
 
 
 @router.post("/reconcile/st/session/start")
-async def start_st_inventory_count_session(req: InventoryCountStartRequest):
+def start_st_inventory_count_session(req: InventoryCountStartRequest):
     cutoff_text, batch_label = _resolve_cutoff(req.cutoff_date, req.cutoff_batch_code)
     existing = db.get_active_inventory_count_session("st")
     if existing:
@@ -85,12 +89,15 @@ async def start_st_inventory_count_session(req: InventoryCountStartRequest):
         cutoff_code=batch_label,
         scope="st",
     )
+    if str(session.get("cutoff_at") or "") != cutoff_text:  # 剛好有人同時開始了另一個截止點
+        raise HTTPException(409, "已有盤點正在進行，請先完成或取消後再開始新的盤點")
     db.log_activity("inventory_count_started", f"盤點開始，截止點 {batch_label or cutoff_text}")
     return {"ok": True, "session": session}
 
 
 @router.post("/reconcile/st/session/cancel")
-async def cancel_st_inventory_count_session():
+@serialized_main_file_write
+def cancel_st_inventory_count_session():
     session = db.get_active_inventory_count_session("st")
     if not session:
         return {"ok": True, "cancelled": False}
@@ -133,7 +140,7 @@ def _parse_part_mappings(value: str) -> dict[str, str]:
 
 
 @router.post("/reconcile/st/preview")
-async def preview_st_reconcile(
+def preview_st_reconcile(
     cutoff_date: str | None = Form(None),
     cutoff_batch_code: str | None = Form(None),
     file: UploadFile = File(...),
@@ -145,7 +152,7 @@ async def preview_st_reconcile(
         raise HTTPException(400, "盤點對帳只支援 xlsx / xls / xlsm")
     cutoff_text, batch_label = _resolve_cutoff(cutoff_date, cutoff_batch_code)
 
-    content = await file.read(MAX_RECONCILE_UPLOAD_BYTES + 1)
+    content = file.file.read(MAX_RECONCILE_UPLOAD_BYTES + 1)
     if len(content) > MAX_RECONCILE_UPLOAD_BYTES:
         raise HTTPException(400, "盤點檔案超過 10MB，請縮小後再上傳")
 
@@ -164,7 +171,8 @@ async def preview_st_reconcile(
 
 
 @router.post("/reconcile/st/commit")
-async def commit_st_reconcile(
+@serialized_main_file_write
+def commit_st_reconcile(
     cutoff_date: str | None = Form(None),
     cutoff_batch_code: str | None = Form(None),
     file: UploadFile = File(...),
@@ -188,7 +196,7 @@ async def commit_st_reconcile(
     if batch_label and not str(preview_token or "").strip():
         raise HTTPException(409, "找不到本次試算憑證，請重新試算後再按確認")
 
-    content = await file.read(MAX_RECONCILE_UPLOAD_BYTES + 1)
+    content = file.file.read(MAX_RECONCILE_UPLOAD_BYTES + 1)
     if len(content) > MAX_RECONCILE_UPLOAD_BYTES:
         raise HTTPException(400, "盤點檔案超過 10MB，請縮小後再上傳")
     if part_numbers is not None and not selected_parts:
@@ -236,13 +244,13 @@ class CountUndoRequest(BaseModel):
 
 
 @router.get('/reconcile/st/count-undo')
-async def get_count_undo_options():
+def get_count_undo_options():
     from ..services.count_undo import list_count_undo
     return list_count_undo()
 
 
 @router.get('/reconcile/st/count-undo/{session_id}/backup')
-async def download_count_backup(session_id: int):
+def download_count_backup(session_id: int):
     from fastapi.responses import FileResponse
     from ..services.count_undo import count_undo_backup
     try:
@@ -253,7 +261,8 @@ async def download_count_backup(session_id: int):
 
 
 @router.post('/reconcile/st/count-undo/{session_id}')
-async def undo_inventory_count(session_id: int, req: CountUndoRequest):
+@serialized_main_file_write
+def undo_inventory_count(session_id: int, req: CountUndoRequest):
     from ..services.count_undo import undo_main_count
     try:
         return undo_main_count(session_id, req.token)
