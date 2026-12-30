@@ -275,6 +275,38 @@ class BatchRollbackApiTests(unittest.TestCase):
         self.assertIn("鎖定", job["result"]["failure"]["error"])
         self.assertIn("剩下的已停止", job["message"])
 
+    def test_blocked_while_inventory_count_is_active(self):
+        with patch("main.get_inventory_count_lock", return_value={"id": 7, "status": "active"}), \
+             patch("app.routers.schedule._precise_rollback_dispatch_session") as rollback:
+            resp = self.client.post("/api/schedule/rollback-batch/execute", json={"order_ids": [1], "confirm": True})
+        self.assertEqual(resp.status_code, 423)
+        self.assertEqual(resp.json()["code"], "inventory_count_locked")
+        self.assertIsNone(batch_rollback.get_latest_job())
+        rollback.assert_not_called()
+
+    def test_count_started_midway_stops_remaining_orders(self):
+        fake = FakeDb()
+        counting = []
+
+        def rollback(session, backup_dir=None):
+            fake.active.pop(session["order_id"], None)
+            counting.append({"id": 7})  # 第一筆退到一半時有人開始盤點
+            return {"ok": True, "precise": {}}
+
+        with patch("app.routers.schedule.batch_rollback.db", fake), \
+             patch("app.services.batch_rollback.evaluate_precise_rollback", return_value={"ok": True}), \
+             patch("app.routers.schedule._precise_rollback_dispatch_session", side_effect=rollback), \
+             patch("main.get_inventory_count_lock", return_value=None), \
+             patch("app.routers.schedule.get_inventory_count_lock", side_effect=lambda: counting[0] if counting else None), \
+             patch("app.routers.schedule.db.log_activity"), \
+             patch("app.routers.schedule.db.get_active_merge_drafts", return_value=[]):
+            resp = self.client.post("/api/schedule/rollback-batch/execute",
+                                    json={"order_ids": [1, 2, 3], "confirm": True})
+            job = self._wait(resp.json()["job_id"])
+        self.assertEqual([i["order_id"] for i in job["rolled_back"]], [3])
+        self.assertEqual([i["order_id"] for i in job["not_rolled_back"]], [2, 1])
+        self.assertIn("盤點進行中", job["result"]["failure"]["error"])
+
     def test_unexpected_crash_marks_failed_with_done_and_not_done(self):
         class CrashDb(FakeDb):
             def get_active_dispatch_session(self, oid):

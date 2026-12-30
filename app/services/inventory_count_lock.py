@@ -29,6 +29,7 @@ def is_inventory_mutation_request(method: str, path: str) -> bool:
         "/api/system/st-inventory/upload",
         "/api/system/st-inventory/erp-sync",
         "/api/schedule/batch-dispatch",
+        "/api/schedule/rollback-batch/execute",
         "/api/schedule/update-and-commit-drafts",
         "/api/schedule/supplement-part",
     }:

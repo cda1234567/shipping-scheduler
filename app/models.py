@@ -253,6 +253,10 @@ class InventoryCountStartRequest(BaseModel):
     cutoff_batch_code: str = ""
 
 
+class InventoryCountCancelRequest(BaseModel):
+    session_id: Optional[int] = None
+
+
 class BomSubstitutionRuleRequest(BaseModel):
     model: str
     old_part_number: str

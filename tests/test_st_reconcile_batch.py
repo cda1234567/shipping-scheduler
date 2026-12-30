@@ -19,7 +19,7 @@ from fastapi.testclient import TestClient
 from openpyxl import Workbook, load_workbook
 
 from app import database as db
-from app.models import InventoryCountStartRequest
+from app.models import InventoryCountCancelRequest, InventoryCountStartRequest
 from app.routers import main_file
 from app.routers import reconcile as reconcile_router
 from app.services import main_file_lock, st_reconcile
@@ -447,6 +447,21 @@ class BatchReconcileTests(unittest.TestCase):
             dict(method='POST', url='/reconcile/st/session/cancel'))
         self.assertTrue(responsive)
         self.assertTrue(responses[0].json()['cancelled'])
+
+    def cancel(self, session_id):
+        return reconcile_router.cancel_st_inventory_count_session(InventoryCountCancelRequest(session_id=session_id))
+
+    def test_cancel_after_commit_reports_completed(self):
+        session_id = db.get_active_inventory_count_session('st')['id']
+        self.commit(parts=['EC-20128A-TAB'])
+        self.assertEqual(self.cancel(session_id), {'ok': True, 'cancelled': False, 'status': 'completed'})
+
+    def test_cancel_from_stale_page_keeps_newer_count(self):
+        old = db.get_active_inventory_count_session('st')['id']
+        self.assertTrue(self.cancel(old)['cancelled'])
+        newer = db.start_inventory_count_session(cutoff_at='2026-09-20')['id']
+        self.assertEqual(self.cancel(old), {'ok': True, 'cancelled': False, 'status': 'cancelled'})
+        self.assertEqual(db.get_active_inventory_count_session('st')['id'], newer)
 
     def test_count_start_takes_effect_during_main_write(self):
         self.disk_db()

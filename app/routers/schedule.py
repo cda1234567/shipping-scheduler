@@ -57,7 +57,9 @@ from ..services.dispatch_pipeline import (
     rollback_dispatch_sessions as _rollback_dispatch_sessions,
     precise_rollback_dispatch_session as _precise_rollback_dispatch_session,
 )
+from ..services.inventory_count_lock import INVENTORY_COUNT_LOCKED_MESSAGE, get_inventory_count_lock
 from ..services.inventory_restore_guard import ensure_dispatch_rollback_allowed
+from ..services.main_file_lock import serialized_main_file_write
 from ..services.dispatch_precise_rollback import PRECISE_ROLLBACK_LOG_ACTION, evaluate_precise_rollback
 from ..services.main_event_rollback import PreciseRollbackUnavailable
 from ..services.merge_drafts import (
@@ -2038,6 +2040,14 @@ def _after_batch_precise_rollback(order: dict, result: dict) -> None:
         pass
 
 
+@serialized_main_file_write
+def _rollback_one_unless_counting(session: dict) -> dict:
+    """批次退回在背景逐筆執行，中途可能有人開始盤點；拿到主檔鎖後再查一次，盤點中就停下。"""
+    if get_inventory_count_lock():
+        raise batch_rollback.BatchRollbackError(423, INVENTORY_COUNT_LOCKED_MESSAGE)
+    return _precise_rollback_dispatch_session(session, backup_dir=str(BACKUP_DIR))
+
+
 def _run_batch_rollback_job(req: BatchRollbackRequest, progress: batch_rollback.JobProgress) -> dict:
     """背景執行緒：依新→舊逐筆精準退回，最後更新待發料草稿與操作日誌（同原本同步版）。"""
     def after_each(order: dict, result: dict) -> None:
@@ -2054,7 +2064,7 @@ def _run_batch_rollback_job(req: BatchRollbackRequest, progress: batch_rollback.
         req.order_ids,
         confirm=req.confirm,
         acknowledge_full=req.acknowledge_full,
-        rollback_one=lambda session: _precise_rollback_dispatch_session(session, backup_dir=str(BACKUP_DIR)),
+        rollback_one=_rollback_one_unless_counting,
         after_each=after_each,
         before_each=before_each,
     )

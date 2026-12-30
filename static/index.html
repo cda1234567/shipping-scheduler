@@ -1599,7 +1599,17 @@ async function cancelStInventoryCount() {
 async function performStInventoryCountCancel() {
   if (!confirm("取消盤點後會解除庫存鎖定，尚未提交的盤點數不會寫入。要取消嗎？")) return;
   try {
-    await apiPost("/api/reconcile/st/session/cancel");
+    const result = await apiPost("/api/reconcile/st/session/cancel", { session_id: _activeStInventoryCount?.id ?? null });
+    if (!result.cancelled) {
+      const message = result.status === "completed"
+        ? "這次盤點已經提交完成，沒有取消。能不能回到盤點前，請看「撤回這次盤點」的狀態。"
+        : result.status === "cancelled" ? "這次盤點先前已經取消了。" : "沒有取消任何盤點，請核對目前的盤點狀態。";
+      showToast(message, { tone: "error", duration: 5000 });
+      await loadStInventoryCountSession();
+      clearStReconcilePreview(message);
+      if (result.status === "completed") await Promise.allSettled([loadStCountUndoItems(), handleMainMutation(), refreshStInventoryInMain()]);
+      return;
+    }
     _activeStInventoryCount = null;
     clearStReconcilePreview("盤點已取消，舊試算已清除。");
     renderStInventoryCountSession();

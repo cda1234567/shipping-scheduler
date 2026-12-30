@@ -12,7 +12,7 @@ from pydantic import BaseModel
 
 from .. import database as db
 from ..config import DATA_DIR
-from ..models import InventoryCountStartRequest
+from ..models import InventoryCountCancelRequest, InventoryCountStartRequest
 from ..services.main_file_lock import serialized_main_file_write
 from ..services.st_reconcile import (
     StaleReconcilePreviewError,
@@ -97,10 +97,13 @@ def start_st_inventory_count_session(req: InventoryCountStartRequest):
 
 @router.post("/reconcile/st/session/cancel")
 @serialized_main_file_write
-def cancel_st_inventory_count_session():
+def cancel_st_inventory_count_session(req: InventoryCountCancelRequest | None = None):
+    """只取消畫面上那一次盤點；沒取消成時回傳它現在的狀態，讓畫面說明實際結果。"""
     session = db.get_active_inventory_count_session("st")
-    if not session:
-        return {"ok": True, "cancelled": False}
+    wanted = req.session_id if req else None
+    if not session or (wanted is not None and int(session["id"]) != wanted):
+        status = db.get_inventory_count_session_status(wanted) if wanted is not None else ""
+        return {"ok": True, "cancelled": False, "status": status}
     cancelled = db.finish_inventory_count_session(int(session["id"]), status="cancelled")
     if cancelled:
         db.log_activity("inventory_count_cancelled", f"取消盤點 #{session['id']}")

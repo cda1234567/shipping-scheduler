@@ -1624,6 +1624,12 @@ def get_active_inventory_count_session(scope: str = "st") -> dict | None:
     return dict(row) if row else None
 
 
+def get_inventory_count_session_status(session_id: int) -> str:
+    with get_conn() as conn:
+        row = conn.execute("SELECT status FROM inventory_count_sessions WHERE id=?", (int(session_id),)).fetchone()
+    return str(row["status"]) if row else ""
+
+
 def start_inventory_count_session(*, cutoff_at: str, cutoff_code: str = "", scope: str = "st") -> dict:
     normalized_scope = str(scope or "st").strip() or "st"
     now = _now()
