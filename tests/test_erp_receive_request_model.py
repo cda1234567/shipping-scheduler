@@ -14,6 +14,7 @@ BODY = {
     "rm_date": 20261109,
     "lines": [{"po_no": "PO-1", "row_no": 1, "qty": 3000, "price": 6.6}],
     "confirm": False,
+    "confirm_repeat": True,  # 最近收過同一筆、使用者確認後 handleCreate() 才加
     "client_token": "tok",
     "update_cost": True,
     "exch_rate": 32.77,

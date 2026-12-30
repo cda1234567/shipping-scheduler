@@ -53,7 +53,18 @@ async def receive_create(req: ErpReceiveRequest, request: Request):
     except erp_receive.OverReceiveWarning as exc:
         # 200 + over_receive_warning：沒有寫入任何東西，前端確認後帶 confirm=true 重送
         return {"ok": False, "over_receive_warning": exc.items}
+    except erp_receive.RepeatReceiveWarning as exc:  # 同樣沒有寫入；確認後帶 confirm_repeat=true 重送
+        return {"ok": False, "repeat_receive_warning": exc.items}
     except Exception as exc:  # 已記錄 error 紀錄；統一回應，不洩漏細節
+        raise _http_error(exc) from None
+
+
+@router.post("/check")
+async def receive_check(req: ErpReceiveRequest):
+    """送出後斷線時查證有沒有寫進正航（不寫正航）。"""
+    try:
+        return await run_in_threadpool(erp_receive.check_receive, req.dict())
+    except ErpError as exc:
         raise _http_error(exc) from None
 
 

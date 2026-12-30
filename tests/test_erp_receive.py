@@ -6,7 +6,7 @@ import re
 import sqlite3
 import unittest
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
@@ -833,6 +833,121 @@ class RuleTests(ErpCase):
         with self.assertRaises(ep.DuplicateSubmitError):  # 無 token 但內容相同、60 秒內
             er.create_receive(self.req(), "t", "")
 
+    def lose_response(self, *, committed, **kw):
+        """模擬 commit 途中斷線：committed 決定正航實際有沒有留下資料。"""
+        def commit(conn):
+            if committed:
+                self.erp._snapshot = copy.deepcopy(self.erp.tables)
+            raise RuntimeError("connection lost")
+
+        with patch.object(FakeConn, "commit", commit), self.assertRaisesRegex(er.ErpUnavailable, "結果不確定"):
+            er.create_receive(self.req(client_token="abc", **kw), "t", "")
+
+    def statuses(self):
+        return [r["status"] for r in self.conn.execute("SELECT status FROM erp_receipts ORDER BY id")]
+
+    def test_check_reports_result_by_token(self):
+        self.assertEqual(er.check_receive(self.req(client_token="abc")), {"status": "not_written", "error": ""})
+        made = er.create_receive(self.req(client_token="abc"), "t", "")
+        r = er.check_receive(self.req(client_token="abc"))
+        self.assertEqual((r["status"], r["rm_no"], r["receipt_id"], r["total"]),
+                         ("written", made["rm_no"], made["receipt_id"], 2520.0))
+        with self.assertRaises(er.ReceiveValidationError):
+            er.check_receive(self.req())
+
+    def test_lost_commit_response_is_found_even_on_a_later_day(self):
+        self.lose_response(committed=True)
+        self.assertEqual(self.statuses(), ["pending"])
+        with patch.object(er, "local_now", lambda: NOW + timedelta(days=3)):
+            r = er.check_receive(self.req(client_token="abc"))
+        self.assertEqual((r["status"], r["rm_no"]), ("written", "RM-20261030002"))
+        self.assertEqual(self.statuses(), ["ok"])
+
+    def test_lost_commit_that_rolled_back_can_be_sent_again(self):
+        self.lose_response(committed=False)
+        self.assertEqual(er.check_receive(self.req(client_token="abc"))["status"], "not_written")
+        made = er.create_receive(self.req(client_token="abc"), "t", "")
+        self.assertEqual(er.check_receive(self.req(client_token="abc"))["rm_no"], made["rm_no"])
+        self.assertEqual(self.statuses(), ["error", "ok"])
+
+    def test_number_reused_by_another_receipt_is_not_ours(self):
+        self.lose_response(committed=False)
+        self.conn.execute("UPDATE erp_receipts SET target_db='other'")  # 讓別張單先拿到同一組單號
+        other = er.create_receive(self.req([{"po_no": "PO-2", "row_no": 1, "qty": 10}]), "t", "")
+        self.conn.execute("UPDATE erp_receipts SET target_db='CHIComp13'")
+        self.assertEqual(other["rm_no"], "RM-20261030002")
+        self.assertEqual(er.check_receive(self.req(client_token="abc"))["status"], "not_written")
+
+    def test_edited_quantity_in_erp_still_counts_as_written(self):
+        self.lose_response(committed=True)
+        for row in self.rows("ordExamineSub"):
+            row["Quantity"] = Decimal(90)
+        self.assertEqual(er.check_receive(self.req(client_token="abc"))["status"], "written")
+
+    def test_rm_number_taken_by_manual_bill_is_not_ours(self):
+        self.lose_response(committed=False)
+        self.erp.table("comProdRec").append({"Flag": 100, "BillNO": "RM-20261030002", "FromNO": ""})
+        self.rows("stkBillMain").append({"Flag": 100, "BillNO": "RM-20261030002"})
+        self.assertEqual(er.check_receive(self.req(client_token="abc"))["status"], "not_written")
+
+    def test_receipt_whose_receiving_note_was_deleted_is_still_ours(self):
+        self.lose_response(committed=True)
+        self.erp.tables["ordExamineSub"] = [r for r in self.rows("ordExamineSub") if r["Flag"] != 5]
+        self.assertEqual(er.check_receive(self.req(client_token="abc"))["status"], "written")
+
+    def test_repeat_of_a_recent_line_needs_confirmation(self):
+        again = self.req([{"po_no": "PO-1", "row_no": 1, "qty": 40}], client_token="new")
+        self.lose_response(committed=True)
+        for _ in range(2):  # 查清之後（pending 已變 ok）再送一樣要問
+            with self.assertRaises(er.RepeatReceiveWarning) as caught:
+                er.create_receive(again, "t", "")
+            self.assertEqual([(i["rm_no"], i["qty"]) for i in caught.exception.items], [("RM-20261030002", 100.0)])
+        self.assertEqual((len(self.rows("stkBillMain")), self.statuses()), (2, ["ok"]))
+        # 確認要再收，仍然會問超收
+        with self.assertRaises(er.OverReceiveWarning):
+            er.create_receive({**again, "confirm_repeat": True}, "t", "")
+        self.assertTrue(er.create_receive({**again, "confirm_repeat": True, "confirm": True}, "t", "")["ok"])
+
+    def test_repeat_warning_is_limited_to_same_line_and_recent_days(self):
+        er.create_receive(self.req([{"po_no": "PO-1", "row_no": 1, "qty": 10}]), "t", "")
+        self.assertTrue(er.create_receive(self.req([{"po_no": "PO-1", "row_no": 2, "qty": 10}]), "t", "")["ok"])
+        self.conn.execute("UPDATE erp_receipts SET created_at='2026-10-27T09:59:00'")
+        self.assertTrue(er.create_receive(self.req([{"po_no": "PO-1", "row_no": 1, "qty": 20}]), "t", "")["ok"])
+
+    def test_nothing_is_written_while_a_lost_receive_cannot_be_checked(self):
+        self.lose_response(committed=True)
+        self.erp.fail_on = "FROM ordExamineSub"
+        with self.assertRaises(er.ErpUnavailable):
+            er.check_receive(self.req(client_token="abc"))
+        with self.assertRaises(er.ErpUnavailable):
+            er.create_receive(self.req([{"po_no": "PO-2", "row_no": 1, "qty": 1}]), "t", "")
+        self.assertEqual(self.statuses(), ["pending"])
+
+    def test_local_log_failures_never_hide_the_erp_result(self):
+        locked = sqlite3.OperationalError("database is locked")
+        with patch.object(db, "finish_erp_receipt", side_effect=locked), patch.object(db, "log_activity", side_effect=locked):
+            made = er.create_receive(self.req(client_token="abc"), "t", "")
+        self.assertTrue(made["ok"])
+        self.assertEqual(er.check_receive(self.req(client_token="abc"))["rm_no"], made["rm_no"])
+        # 待確認紀錄存不進去就不 commit
+        self.erp.committed = False
+        with patch.object(db, "add_erp_receipt", side_effect=locked), patch.object(db, "log_activity", side_effect=locked), \
+                self.assertRaisesRegex(er.ErpUnavailable, "已 rollback"):
+            er.create_receive(self.req([{"po_no": "PO-2", "row_no": 1, "qty": 1}]), "t", "")
+        self.assertFalse(self.erp.committed)
+
+    def test_check_running_while_same_receive_in_progress(self):
+        seen = []
+        real = er._write
+
+        def write(*args):
+            seen.append(er.check_receive(self.req(client_token="abc")))
+            return real(*args)
+
+        with patch.object(er, "_write", write):
+            er.create_receive(self.req(client_token="abc"), "t", "")
+        self.assertEqual(seen, [{"status": "running"}])
+
     def test_schema_overrides_use_real_columns(self):
         with self.assertRaises(ep.PoSchemaError):
             er._row("stkBillSub", NoSuchColumn=1)
@@ -908,6 +1023,8 @@ class ApiTests(ErpCase):
         self.assertEqual(ok.status_code, 200, ok.text)
         self.assertEqual(ok.json()["rm_no"], "RM-20261030002")
         self.assertEqual(self.client.get("/api/erp-receive/history").json()["receipts"][0]["rm_no"], "RM-20261030002")
+        checked = self.client.post("/api/erp-receive/check", json={**body, "client_token": "t1"})
+        self.assertEqual((checked.status_code, checked.json()["status"]), (200, "written"))
         dup = self.client.post("/api/erp-receive/create", json={**body, "client_token": "t1"})
         self.assertEqual(dup.status_code, 409)
 
@@ -980,7 +1097,7 @@ class CostTests(ErpCase):
 
     def receive(self, prod, qty, price):
         self.erp.tables["ordBillSub"] = [po_sub("PO-1", 1, prod, 10 ** 7, price=price)]
-        return er.create_receive({"lines": [{"po_no": "PO-1", "row_no": 1, "qty": qty}], "confirm": True}, "t", "")
+        return er.create_receive({"lines": [{"po_no": "PO-1", "row_no": 1, "qty": qty}], "confirm": True, "confirm_repeat": True}, "t", "")
 
     def comp03_case(self, prod, old_q, old_ct, qty, price, expect_avg, other_wares=None):
         self.setup_params(0, 3, 1)
@@ -1428,7 +1545,7 @@ class TaxCurrencyTests(ErpCase):
                 self.erp.table("comCurrencySys").clear()
                 self.usd_setup(1, rate="31")
                 self.rows("ordBillSub")[0].update(QtyRemain=Decimal(1000))  # 第一輪收料扣掉的剩餘量補回
-                req = self.req(entry_ccy=entry)
+                req = self.req(entry_ccy=entry, confirm_repeat=True)
                 r = er.preview_receive(req)
                 self.assertEqual((r["mode"], r["exch_rate"], r["rate_source"], r["rate_required"]), (mode, 31.0, "currency_default", False))
                 self.assertFalse(any(w["code"] == "rate_required" for w in r["warnings"]))

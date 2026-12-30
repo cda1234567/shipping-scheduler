@@ -337,6 +337,108 @@ function overText(items) {
   return `以下明細收料量超過採購單剩餘量（剩餘量最多扣到 0）：\n${items.map(o => `・${o.po_no} #${o.row_no} ${o.part_number}：剩 ${fmt(o.qty_remain)}，收 ${fmt(o.qty)}`).join("\n")}\n\n仍要收料嗎？`;
 }
 
+const CHECK_INTERVAL_MS = 3000;
+const CHECK_LIMIT_MS = 120000; // 夠網站換新版重啟
+const CHECK_REQUEST_MS = 15000; // 單次查證最多等多久
+
+const RETRYABLE_4XX = [408, 429]; // 可能是中間代理回的，不代表本站拒絕
+
+// 只有 4xx（上面兩個除外）和本站自己回的 503（已 rollback）確定沒寫入；其他（連不上、502、524、500、commit 結果不確定）都要另外查
+function isOutcomeUnknown(error) {
+  if (!error.status) return true;
+  if (error.status < 500) return RETRYABLE_4XX.includes(error.status);
+  const detail = error.payload?.detail;
+  return error.status !== 503 || !detail || String(detail).includes("結果不確定");
+}
+
+function checkOnce(body) {
+  return Promise.race([
+    apiPost("/api/erp-receive/check", body),
+    new Promise((_, reject) => setTimeout(() => reject(new Error("查證逾時")), CHECK_REQUEST_MS)),
+  ]);
+}
+
+function showResult(kind, html) {
+  const result = el("erp-receive-result");
+  result.className = `erp-po-result is-${kind}`;
+  result.innerHTML = html;
+  result.hidden = false;
+}
+
+// 斷線後查證；連續兩次都查無才算沒寫入（避免送出的要求還在路上）。查不出來回 null
+async function checkOutcome(body) {
+  let misses = 0;
+  const deadline = Date.now() + CHECK_LIMIT_MS;
+  while (Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, CHECK_INTERVAL_MS));
+    try {
+      const r = await checkOnce(body);
+      if (r.status === "written") return r;
+      misses = r.status === "not_written" ? misses + 1 : 0;
+      if (misses >= 2) return r;
+    } catch (error) {
+      if (error.status && error.status < 500 && !RETRYABLE_4XX.includes(error.status)) return null;
+      misses = 0;
+    }
+  }
+  return null;
+}
+
+// 送出並回傳寫入結果；使用者取消或確定沒寫入時回 null（訊息已顯示）
+async function submitReceive(body) {
+  try {
+    return await apiPost("/api/erp-receive/create", body);
+  } catch (error) {
+    if (isOutcomeUnknown(error)) return resolveOutcome(body);
+    showResult("error", `${error.status === 409 ? "⚠ 這次沒有送出：" : "❌ 寫入失敗："}${esc(error.message)}`);
+    return null;
+  }
+}
+
+async function resolveOutcome(body) {
+  showResult("pending", "⏳ 連線中斷，正在確認這張單有沒有寫進正航。網站可能正在更新，請稍等，先不要重新送出。");
+  const r = await checkOutcome(body);
+  if (r?.status === "written") return r;
+  if (r?.status === "not_written") {
+    showResult("error", `這張單沒有寫進正航，可以重新送出。${r.error ? `原因：${esc(r.error)}` : "剛才送出時連線中斷了。"}`);
+    return null;
+  }
+  hidePreview(); // 還不確定：收掉確認鈕，避免重複收料
+  showResult("error", '還不能確定有沒有寫進正航，請先不要重新送出。<button type="button" class="btn btn-sm" id="btn-erp-receive-recheck">再查一次</button>');
+  el("btn-erp-receive-recheck")?.addEventListener("click", () => { void recheckOutcome(body); });
+  return null;
+}
+
+async function recheckOutcome(body) {
+  if (_busy || !requireEdit()) return;
+  _busy = true;
+  try {
+    const r = await resolveOutcome(body);
+    if (r) await finishCreate(r);
+  } finally {
+    _busy = false;
+    void refreshHistory();
+  }
+}
+
+async function finishCreate(r) {
+  const total = r.totals?.total ?? r.total;
+  const totalText = total == null ? "" : `，合計 ${esc(r.currency || "NTD")} ${fmt(total)}`;
+  const print = r.receipt_id
+    ? `　<button type="button" class="btn btn-sm" data-rm-print="${esc(r.receipt_id)}">🖨 列印進貨單</button>`
+    : "";
+  showResult("ok", `✅ 已寫入 ${esc(r.target_label)}：收料 <strong class="mono">${esc(r.im_no)}</strong>　驗收 <strong class="mono">${esc(r.qm_no)}</strong>　進貨 <strong class="mono">${esc(r.rm_no)}</strong>${totalText}${r.closed_pos?.length ? `　已結案採購單：${esc(r.closed_pos.join("、"))}` : ""}${print}`);
+  hidePreview();
+  resetEntryChoices();
+  _picker.clear();
+  showToast(`已建立進貨單 ${r.rm_no}`, { tone: "success" });
+  try { await _picker.reload(); } catch (error) { showToast(`收料已寫入，但明細更新失敗：${error.message}`, { tone: "error" }); }
+}
+
+function repeatText(items) {
+  return `最近已經收過同一筆採購單明細：\n${items.map(o => `・${o.po_no} #${o.row_no} ${o.part_number}：${String(o.created_at).slice(0, 16).replace("T", " ")} 收 ${fmt(o.qty)}，進貨單 ${o.rm_no}`).join("\n")}\n\n如果上次送出時斷線，可能就是這一張。確定還要再收一次嗎？`;
+}
+
 async function handleCreate() {
   if (_busy || !requireEdit()) return;
   let body;
@@ -385,25 +487,18 @@ async function handleCreate() {
   _busy = true;
   const btn = el("btn-erp-receive-create");
   if (btn) btn.disabled = true;
-  const result = el("erp-receive-result");
   try {
-    let r = await apiPost("/api/erp-receive/create", body);
-    if (r.over_receive_warning) {
-      if (!window.confirm(overText(r.over_receive_warning))) { showToast("已取消，未寫入"); return; }
-      r = await apiPost("/api/erp-receive/create", { ...body, confirm: true });
+    let r = await submitReceive(body);
+    if (r?.repeat_receive_warning) {
+      if (!window.confirm(repeatText(r.repeat_receive_warning))) { showToast("已取消，未寫入"); return; }
+      body = { ...body, confirm_repeat: true };
+      r = await submitReceive(body);
     }
-    result.className = "erp-po-result is-ok";
-    result.innerHTML = `✅ 已寫入 ${esc(r.target_label)}：收料 <strong class="mono">${esc(r.im_no)}</strong>　驗收 <strong class="mono">${esc(r.qm_no)}</strong>　進貨 <strong class="mono">${esc(r.rm_no)}</strong>，合計 ${esc(r.currency || "NTD")} ${fmt(r.totals.total)}${r.closed_pos?.length ? `　已結案採購單：${esc(r.closed_pos.join("、"))}` : ""}${r.receipt_id ? `　<button type="button" class="btn btn-sm" data-rm-print="${esc(r.receipt_id)}">🖨 列印進貨單</button>` : ""}`;
-    result.hidden = false;
-    hidePreview();
-    resetEntryChoices();
-    _picker.clear();
-    await _picker.reload();
-    showToast(`已建立進貨單 ${r.rm_no}`, { tone: "success" });
-  } catch (error) {
-    result.className = "erp-po-result is-error";
-    result.textContent = `❌ 寫入失敗：${error.message}`;
-    result.hidden = false;
+    if (r?.over_receive_warning) {
+      if (!window.confirm(overText(r.over_receive_warning))) { showToast("已取消，未寫入"); return; }
+      r = await submitReceive({ ...body, confirm: true });
+    }
+    if (r) await finishCreate(r);
   } finally {
     _busy = false;
     if (btn) btn.disabled = false;
@@ -421,7 +516,7 @@ async function refreshHistory() {
       return `<tr class="${ok ? "" : "erp-po-row-error"}"><td>${esc(String(o.created_at).slice(0, 16).replace("T", " "))}</td>
         <td class="mono">${ok ? `${esc(o.im_no)} / ${esc(o.qm_no)} / ${esc(o.rm_no)}` : "—"}${o.erp_deleted ? ' <span class="po-status-badge badge-no-bom" title="正航已查無此進貨單，本機紀錄保留">正航已刪</span>' : ""}</td><td>${esc(o.target_db)}</td>
         <td>${esc(o.vendor_id)} ${esc(o.vendor_name)}</td><td class="num">${ok ? fmt(o.total) : "—"}</td>
-        <td>${ok ? "成功" : `<span title="${esc(o.error)}">失敗：${esc(String(o.error).slice(0, 40))}</span>`}</td>
+        <td>${ok ? "成功" : o.status === "pending" ? `待確認，請到正航核對進貨單 ${esc(o.rm_no)}` : `<span title="${esc(o.error)}">失敗：${esc(String(o.error).slice(0, 40))}</span>`}</td>
         <td>${ok && o.rm_no ? `<button type="button" class="btn btn-sm" data-rm-print="${esc(o.id)}" title="列印進貨單 ${esc(o.rm_no)}">🖨 列印</button>` : ""}</td></tr>`;
     }).join("") : '<tr><td colspan="7" class="erp-po-hint">尚無紀錄</td></tr>';
   } catch (error) {

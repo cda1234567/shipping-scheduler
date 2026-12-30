@@ -203,6 +203,11 @@ def claim(fp: str) -> bool:
         return True
 
 
+def is_inflight(fp: str) -> bool:
+    with _INFLIGHT_LOCK:
+        return fp in _INFLIGHT
+
+
 def release(fp: str) -> None:
     with _INFLIGHT_LOCK:
         _INFLIGHT.discard(fp)

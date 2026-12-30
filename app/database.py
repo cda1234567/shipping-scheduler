@@ -4433,6 +4433,40 @@ def find_erp_receipt_by_token(token: str) -> dict | None:
         return dict(row) if row else None
 
 
+def find_erp_receipt_attempt(token: str) -> dict | None:
+    """這個 token 的收料紀錄，不限狀態：成功優先，其次待確認（pending），再來是最近一次失敗。"""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM erp_receipts WHERE client_token=? "
+            "ORDER BY status='ok' DESC, status='pending' DESC, id DESC LIMIT 1", (token,)
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def list_pending_erp_receipts(target_db: str) -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM erp_receipts WHERE status='pending' AND target_db=? ORDER BY id", (target_db,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def list_ok_erp_receipts_since(target_db: str, since_iso: str) -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM erp_receipts WHERE status='ok' AND target_db=? AND created_at>=? ORDER BY id",
+            (target_db, since_iso),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def finish_erp_receipt(receipt_id: int, status: str, error: str = "") -> None:
+    """待確認（pending）的收料紀錄改成 ok 或 error；已經有結果的不動。"""
+    with get_conn() as conn:
+        conn.execute("UPDATE erp_receipts SET status=?, error=? WHERE id=? AND status='pending'",
+                     (status, error, int(receipt_id)))
+
+
 def find_recent_erp_receipt(fingerprint: str, since_iso: str) -> dict | None:
     """created_at >= since_iso 且內容指紋相同的成功紀錄。"""
     with get_conn() as conn:

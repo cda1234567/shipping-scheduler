@@ -537,6 +537,92 @@ const pick = body => {
         completed = run_node(script)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
 
+    def test_lost_connection_checks_outcome_with_node(self):
+        script = r"""
+const err = (status, payload = null, message = `HTTP ${status}`) => Object.assign(new Error(message), { status, payload });
+const written = { status: 'written', target_label: '公司3（正式）', im_no: 'IM-9', qm_no: 'QM-9', rm_no: 'RM-9', currency: 'NTD', total: 2520, receipt_id: 7 };
+
+// create / check 依序回應；Error 就丟出，用完重複最後一個
+async function scenario(creates, checks, { reload = async () => {} } = {}) {
+  const t = await setup(() => ({ ...fx.with, update_cost: true, rm_date: 20261109 }));
+  const calls = [];
+  const next = list => { const v = list.length > 1 ? list.shift() : list[0]; if (v instanceof Error) throw v; return v; };
+  // 3 秒的查證間隔直接快轉；單次逾時（15 秒）不觸發
+  let now = 0;
+  t.ctx.Date = { now: () => now };
+  t.ctx.setTimeout = (fn, ms) => { if (ms === 3000) { now += ms; setTimeout(fn, 0); } };
+  t.asked = [];
+  t.ctx.window.confirm = text => { t.asked.push(text); return true; };
+  t.ctx.testReload = reload;
+  t.run(`_picker.clear = () => {}; _picker.reload = () => testReload(); _rate = '32.77'; _rateVendor = 'P0373';`);
+  await t.run('handlePreview()');
+  t.ctx.apiPost = async (path, body) => { calls.push({ path: path.split('/').pop(), body }); return next(path.endsWith('/create') ? creates : checks); };
+  await t.run('handleCreate()');
+  const box = t.els['erp-receive-result'];
+  return { t, calls, box, count: name => calls.filter(c => c.path === name).length };
+}
+
+{ // 502 → 網站重啟中也 502 → 查到已寫入
+  const s = await scenario([err(502)], [err(502), new TypeError('Failed to fetch'), { status: 'running' }, written]);
+  assert.equal(s.count('create'), 1, '絕不自動重送');
+  assert.equal(s.count('check'), 4);
+  assert.equal(s.calls[1].body.client_token, s.calls[0].body.client_token);
+  assert.ok(s.box.innerHTML.includes('已寫入') && s.box.innerHTML.includes('RM-9') && s.box.innerHTML.includes('2,520'));
+  assert.ok(s.box.className.includes('is-ok'));
+  assert.equal(s.t.run('_preview'), null);
+}
+{ // 連續兩次查無才說沒寫入，預覽與 token 保留
+  const s = await scenario([new TypeError('Failed to fetch')], [{ status: 'not_written' }, { status: 'running' }, { status: 'not_written' }]);
+  assert.equal(s.count('check'), 4);
+  assert.ok(s.box.innerHTML.includes('沒有寫進正航') && s.box.innerHTML.includes('可以重新送出'));
+  assert.equal(s.t.run('_token'), s.calls[0].body.client_token);
+  assert.equal(s.t.els['btn-erp-receive-create'].disabled, false);
+}
+{ // 一直查不到：不能說沒寫入，收掉確認鈕，可再查一次
+  const checks = [err(503, { detail: '無法連線 ERP' })];
+  const s = await scenario([err(524)], checks);
+  assert.ok(s.box.innerHTML.includes('還不能確定') && !s.box.innerHTML.includes('可以重新送出'));
+  assert.equal(s.t.run('_preview'), null);
+  checks[0] = written;
+  s.t.els['btn-erp-receive-recheck'].fire('click');
+  for (let i = 0; i < 20; i++) await flush();
+  assert.ok(s.box.innerHTML.includes('RM-9'));
+  assert.equal(s.count('create'), 1);
+}
+{ // 本站明確回報的失敗照舊顯示，不查證
+  const s = await scenario([err(503, { detail: '寫入正航失敗，已 rollback' }, '寫入正航失敗，已 rollback')], [written]);
+  assert.equal(s.count('check'), 0);
+  assert.ok(s.box.innerHTML.includes('寫入失敗：寫入正航失敗'));
+}
+{ // 500 不能確定有沒有寫入，要查證；沒寫入時顯示原因
+  const s = await scenario([err(500, { detail: 'OperationalError' })], [{ status: 'not_written', error: '單號撞號' }]);
+  assert.equal(s.count('check'), 2);
+  assert.ok(s.box.innerHTML.includes('單號撞號'));
+}
+{ // 最近收過同一筆：列出進貨單號問過才再送
+  const repeat = { ok: false, repeat_receive_warning: [{ rm_no: 'RM-8', created_at: '2026-11-09T10:00:00', po_no: 'PO-1', row_no: 1, part_number: 'P', qty: 5 }] };
+  const s = await scenario([repeat, { ...written, totals: { total: 2520 } }], [written]);
+  assert.deepEqual(s.calls.map(c => [c.path, Boolean(c.body.confirm_repeat)]), [['create', false], ['create', true]]);
+  assert.ok(s.t.asked.at(-1).includes('RM-8') && s.box.innerHTML.includes('RM-9'));
+}
+{ // 重複送出不是寫入失敗
+  const s = await scenario([err(409, { detail: '已建立 RM-1' }, '已建立 RM-1')], [written]);
+  assert.equal(s.count('check'), 0);
+  assert.ok(s.box.innerHTML.includes('已建立 RM-1') && !s.box.innerHTML.includes('寫入失敗'));
+}
+{ // commit 結果不確定要查證
+  const s = await scenario([err(503, { detail: 'commit 失敗，結果不確定，請到正航確認' })], [written]);
+  assert.equal(s.count('check'), 1);
+}
+{ // 已寫入、但之後更新明細失敗：不可顯示寫入失敗
+  const s = await scenario([{ ...written, totals: { total: 2520 } }], [written], { reload: async () => { throw new Error('HTTP 502'); } });
+  assert.ok(s.box.className.includes('is-ok') && s.box.innerHTML.includes('RM-9'));
+  assert.ok(s.t.toasts.some(x => x.msg.includes('收料已寫入')));
+}
+"""
+        completed = run_node(script)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
     def test_module_syntax(self):
         for name in ("erp_receive.js", "open_line_picker.js"):
             completed = subprocess.run(["node", "--check", str(STATIC / "modules" / name)], capture_output=True, text=True)
