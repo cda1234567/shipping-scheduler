@@ -723,7 +723,7 @@ class InvoicePreviewCreateRateTests(unittest.TestCase):
         try:
             preview = inv.preview_invoice(dict(raw))
             req = inv.normalize_request(dict(raw, confirm=True))
-            created = inv._write(req, "CHIComp13", {}, "web", "10.0.0.1")
+            created = inv._write(req, "CHIComp13", {}, "web", "10.0.0.1", lambda result: None)
         finally:
             for pt in reversed(patches):
                 pt.stop()
@@ -827,7 +827,7 @@ class InvoiceBillSerialTests(unittest.TestCase):
             self.assertEqual((r["bill_no"], r["bill_serial_manual"]), (want, True), typed)
             self.assertFalse(r["number_taken"])
             nxt.assert_not_called()
-            created, executed, conn, nxt = self._run(lambda: inv._write(self._req(typed), "CHIComp13", {}, "web", ""))
+            created, executed, conn, nxt = self._run(lambda: inv._write(self._req(typed), "CHIComp13", {}, "web", "", lambda result: None))
             self.assertEqual(created["bill_no"], want)
             self.assertEqual(rows_of(executed[0], "TraBillMain")[0]["BillNo"], want)
             self.assertTrue(conn.committed)
@@ -848,7 +848,7 @@ class InvoiceBillSerialTests(unittest.TestCase):
 
     def test_create_with_taken_typed_number_writes_nothing(self):
         def boom():
-            return inv._write(self._req("304"), "CHIComp13", {}, "web", "")
+            return inv._write(self._req("304"), "CHIComp13", {}, "web", "", lambda result: None)
         with self.assertRaises(inv.InvoiceValidationError) as cm:
             self._run(boom, existing=lambda cur, no, lock=True: ["TraBillMain"])
         self.assertIn("ST-2026304", str(cm.exception))
@@ -863,7 +863,7 @@ class InvoiceBillSerialTests(unittest.TestCase):
             pt.start()
         try:
             with self.assertRaises(inv.InvoiceValidationError):
-                inv._write(self._req("306"), "CHIComp13", {}, "web", "")
+                inv._write(self._req("306"), "CHIComp13", {}, "web", "", lambda result: None)
             inv.next_invoice_serial.assert_not_called()
         finally:
             for pt in reversed(patches):
@@ -886,7 +886,7 @@ class InvoiceBillSerialTests(unittest.TestCase):
         try:
             with patch.object(inv.er, "is_duplicate_key_error", return_value=True):
                 with self.assertRaises(inv.InvoiceValidationError) as cm:
-                    inv._write(self._req("307"), "CHIComp13", {}, "web", "")
+                    inv._write(self._req("307"), "CHIComp13", {}, "web", "", lambda result: None)
         finally:
             for pt in reversed(patches):
                 pt.stop()
@@ -920,6 +920,7 @@ BODY = {
     "inv_date": 20261028,
     "lines": [{"sc_no": "MO-2607031", "row_no": 1, "qty": 10000, "price": 1.56}],
     "confirm": False,
+    "confirm_repeat": False,
     "client_token": "tok",
     "update_cost": True,
     "exch_rate": 32.215,

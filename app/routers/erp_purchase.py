@@ -3,7 +3,9 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 
-from ..models import ErpPoCreateRequest, ErpPoEditRequest, ErpPoRequest, ErpPoTermsRequest, ErpPoUpdateRequest
+from ..models import (
+    ErpOutcomeCheckRequest, ErpPoCreateRequest, ErpPoEditRequest, ErpPoRequest, ErpPoTermsRequest, ErpPoUpdateRequest,
+)
 from ..services import erp_po_print_info, erp_purchase, erp_purchase_edit, postprocess
 from ..services.erp_stock import ErpError, ErpNotConfigured, ErpUnavailable
 
@@ -111,6 +113,15 @@ async def po_create(req: ErpPoCreateRequest, request: Request):
     except ErpError as exc:
         raise _http_error(exc) from None
     except Exception as exc:  # 其他例外（已記錄 error 紀錄）統一回 500，不洩漏細節
+        raise _http_error(exc) from None
+
+
+@router.post("/check")
+async def po_check(req: ErpOutcomeCheckRequest):
+    """送出後斷線時查證這張採購單有沒有寫進正航（不寫正航）。"""
+    try:
+        return await run_in_threadpool(erp_purchase.check_po, req.client_token)
+    except ErpError as exc:
         raise _http_error(exc) from None
 
 

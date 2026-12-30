@@ -1,6 +1,7 @@
 import { apiJson, apiPost, esc, showToast } from "/static/modules/api.js";
 import { isEditAuthenticated, openEditAuthModal } from "/static/modules/edit_auth.js";
 import { decoratePoMailBadges, poMailFailedHint, poMailSlot } from "/static/modules/po_mail_status.js";
+import { CHECKING_TEXT, OutcomeUncertainError, checkOutcome, isOutcomeUnknown, notWrittenText } from "/static/modules/erp_outcome.js";
 
 const LEAD_DAYS = 14;
 
@@ -591,27 +592,59 @@ async function handlePreview() {
 }
 
 class CancelledError extends Error {}
+class NotWrittenError extends Error {} // 斷線後查證，確定沒寫入
 
-/** 建立一張採購單；後端回 postprocess_warning / duplicate_warning 時先確認再重送。使用者取消丟 CancelledError。 */
-async function createOne(body, coveredParts) {
-  let payload = { ...body, confirm: true };
-  let r = await apiPost("/api/erp/po/create", payload);
-  if (r.postprocess_warning?.length) {
-    const uncovered = r.postprocess_warning.filter(w => !coveredParts.has(w.process_part));
-    if (uncovered.length && !window.confirm(`${postprocessWarningText(uncovered)}\n\n仍要只開這張採購單嗎？`)) {
-      throw new CancelledError("已取消：鈞洋件的後段加工件不在這批採購單中，未寫入。");
-    }
-    payload = { ...payload, confirm_missing_postprocess: true };
-    r = await apiPost("/api/erp/po/create", payload);
-  }
-  if (r.duplicate_warning) {
-    // 後端沒有寫入任何東西；使用者確認後才帶 allow_duplicate 重送
-    if (!window.confirm(duplicateWarningText(r.duplicate_warning))) {
-      throw new CancelledError("已取消：明細在本站已開過採購單，未寫入。");
-    }
-    r = await apiPost("/api/erp/po/create", { ...payload, allow_duplicate: true });
-  }
+export function newToken() {
+  return globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
+}
+
+function showResult(kind, html) {
+  const result = document.getElementById("erp-po-result");
+  if (!result) return;
+  result.className = `erp-po-result is-${kind}`;
+  result.innerHTML = html;
+  result.hidden = false;
+}
+
+/** 斷線後查證這張採購單：已寫入就回傳結果；沒寫入丟 NotWrittenError；查不出來丟 OutcomeUncertainError。 */
+async function resolveOne(token) {
+  showResult("pending", CHECKING_TEXT);
+  const r = await checkOutcome(() => apiPost("/api/erp/po/check", { client_token: token }));
+  if (r.status !== "written") throw new NotWrittenError(`這張採購單${notWrittenText(r.error)}`);
   return r;
+}
+
+/** 建立一張採購單；送出後斷線就查證有沒有寫入。 */
+async function createOne(body, coveredParts) {
+  try {
+    return await postOne(body, coveredParts);
+  } catch (error) {
+    if (error instanceof CancelledError || !isOutcomeUnknown(error)) throw error;
+    return resolveOne(body.client_token);
+  }
+}
+
+/** 送出一張採購單；後端回 postprocess_warning / duplicate_warning 時先確認再重送。使用者取消丟 CancelledError。 */
+async function postOne(body, coveredParts) {
+  let payload = { ...body, confirm: true };
+  for (;;) {
+    const r = await apiPost("/api/erp/po/create", payload);
+    // 後端沒有寫入任何東西；使用者確認後才帶旗標重送
+    if (r.postprocess_warning?.length) {
+      const uncovered = r.postprocess_warning.filter(w => !coveredParts.has(w.process_part));
+      if (uncovered.length && !window.confirm(`${postprocessWarningText(uncovered)}\n\n仍要只開這張採購單嗎？`)) {
+        throw new CancelledError("已取消：鈞洋件的後段加工件不在這批採購單中，未寫入。");
+      }
+      payload = { ...payload, confirm_missing_postprocess: true };
+    } else if (r.duplicate_warning) {
+      if (!window.confirm(duplicateWarningText(r.duplicate_warning))) {
+        throw new CancelledError("已取消：明細在本站已開過採購單，未寫入。");
+      }
+      payload = { ...payload, allow_duplicate: true };
+    } else {
+      return r;
+    }
+  }
 }
 
 async function handleCreate() {
@@ -622,40 +655,82 @@ async function handleCreate() {
   try { bodies = buildBodies(); companionBodies = buildCompanionBodies(); } catch (error) { showToast(error.message, { tone: "error" }); return; }
   const count = bodies.length + companionBodies.length;
   if (!window.confirm(`確定要在「${label}」建立${count > 1 ? ` ${count} 張` : "這張"}採購單嗎？\n寫入後無法從本系統修改或刪除。`)) return;
-  setBusy(true);
-  const result = document.getElementById("erp-po-result");
+  const covered = new Set(_companions.map(c => c.part));
+  const queue = [...bodies.map(b => [b, covered]), ...companionBodies.map(c => [c, new Set()])]
+    .map(([body, parts]) => [{ ...body, client_token: newToken() }, parts]);
   const done = [];
+  setBusy(true);
   try {
-    const covered = new Set(_companions.map(c => c.part));
-    for (const b of bodies) done.push(await createOne(b, covered));
-    for (const c of companionBodies) done.push(await createOne(c, new Set()));
-    if (result) {
-      result.className = "erp-po-result is-ok";
-      result.innerHTML = done.map(r =>
-        `<div>✅ 已寫入 ${esc(r.target_label)}：採購單 <strong class="mono">${esc(r.bill_no)}</strong> ${poMailSlot(r.bill_no)}（${esc(r.supplier.id)}），${r.tax_label ? `${esc(r.tax_label)}，` : ""}含稅合計 ${r.currency && r.currency !== "NTD" ? `${esc(r.currency)} ` : ""}${fmtMoney(r.totals.total)}</div>`).join("");
-      result.hidden = false;
-      void decoratePoMailBadges(result);
-    }
-    const preview = document.getElementById("erp-po-preview");
-    if (preview) { preview.hidden = true; preview.innerHTML = ""; }
+    for (const [body, parts] of queue) done.push(await createOne(body, parts));
+  } catch (error) {
+    if (error instanceof OutcomeUncertainError) showUncertain(queue[done.length][0].client_token, done, queue.length);
+    else showResult("error", `${esc(failText(error))}${esc(writtenText(done))}`);
+  } finally {
+    setBusy(false);
+    void refreshHistory();
+  }
+  if (done.length === queue.length) finishCreate(done);
+}
+
+function failText(error) {
+  if (error instanceof CancelledError || error instanceof NotWrittenError) return error.message;
+  return `${error.status === 409 ? "⚠ 這次沒有送出：" : "❌ 寫入失敗："}${error.message}`;
+}
+
+function writtenText(done) {
+  return done.length ? `（已寫入 ${done.map(r => r.bill_no).join("、")}，其餘未寫入）` : "";
+}
+
+function hidePreview() {
+  const preview = document.getElementById("erp-po-preview");
+  if (preview) { preview.hidden = true; preview.innerHTML = ""; }
+}
+
+/** 還不確定某一張有沒有寫入：收掉確認鈕避免重複開單，並提供「再查一次」。 */
+function showUncertain(token, done, total, form = formState()) {
+  hidePreview();
+  const rest = total - done.length - 1;
+  const others = `${done.length ? `已寫入 ${done.map(r => r.bill_no).join("、")}。` : ""}${rest ? `後面 ${rest} 張沒有送出。` : ""}`;
+  showResult("error", `${esc(new OutcomeUncertainError().message + others)}<button type="button" class="btn btn-sm" id="btn-erp-po-recheck">再查一次</button>`);
+  document.getElementById("btn-erp-po-recheck")?.addEventListener("click", () => { void recheckOutcome(token, done, total, form); });
+}
+
+async function recheckOutcome(token, done, total, form) {
+  if (_busy || !requireEdit()) return;
+  setBusy(true);
+  try {
+    const written = [...done, await resolveOne(token)];
+    if (written.length === total) finishCreate(written, formState() === form);
+    else showResult("error", `已寫入 ${esc(written.map(r => r.bill_no).join("、"))}，後面 ${total - written.length} 張沒有送出，請刪掉已開的明細再重新預覽。`);
+  } catch (error) {
+    if (error instanceof OutcomeUncertainError) showUncertain(token, done, total, form);
+    else showResult("error", `${esc(failText(error))}${esc(writtenText(done))}`);
+  } finally {
+    setBusy(false);
+    void refreshHistory();
+  }
+}
+
+function formState() {
+  return JSON.stringify([_supplier, _lines, _companions]);
+}
+
+/** resetForm = false：等查證時使用者已經在填下一張，不可清掉。 */
+function finishCreate(done, resetForm = true) {
+  showResult("ok", done.map(r =>
+    `<div>✅ 已寫入 ${esc(r.target_label)}：採購單 <strong class="mono">${esc(r.bill_no)}</strong> ${poMailSlot(r.bill_no)}（${esc(r.supplier.id)}），${r.tax_label ? `${esc(r.tax_label)}，` : ""}含稅合計 ${r.currency && r.currency !== "NTD" ? `${esc(r.currency)} ` : ""}${fmtMoney(r.totals.total)}</div>`).join(""));
+  const result = document.getElementById("erp-po-result");
+  if (result) void decoratePoMailBadges(result);
+  if (resetForm) {
+    hidePreview();
     _lines = [newLine()];
     _companions = [];
     _taxManual = false;
     renderTaxHint();
     renderLines();
     renderCompanions();
-    showToast(`已建立採購單 ${done.map(r => r.bill_no).join("、")}`, { tone: "success" });
-  } catch (error) {
-    if (result) {
-      result.className = "erp-po-result is-error";
-      const written = done.length ? `（已寫入 ${done.map(r => r.bill_no).join("、")}，其餘未寫入）` : "";
-      result.textContent = error instanceof CancelledError ? `${error.message}${written}` : `❌ 寫入失敗：${error.message}${written}`;
-      result.hidden = false;
-    }
-  } finally {
-    setBusy(false);
-    void refreshHistory();
   }
+  showToast(`已建立採購單 ${done.map(r => r.bill_no).join("、")}`, { tone: "success" });
 }
 
 /** 重複開單警告（後端 duplicate_warning）轉成確認視窗文字：每行列出料號與已開過的單號 / 日期 / 數量。 */
@@ -713,7 +788,7 @@ async function refreshHistory() {
         <td>${esc(o.supplier_id)} ${esc(o.supplier_name)}</td>
         <td>${first}${more}${historyLinesHtml(o, lines)}</td>
         <td class="num">${ok ? fmtMoney(o.total) : "—"}</td>
-        <td>${ok ? "成功" : `<span title="${esc(o.error)}">失敗：${esc(String(o.error).slice(0, 40))}</span>`}</td></tr>`;
+        <td>${ok ? "成功" : o.status === "pending" ? "待確認，請到正航核對" : `<span title="${esc(o.error)}">失敗：${esc(String(o.error).slice(0, 40))}</span>`}</td></tr>`;
     }).join("") : '<tr><td colspan="7" class="erp-po-hint">尚無紀錄</td></tr>';
   } catch (error) {
     body.innerHTML = `<tr><td colspan="7" class="erp-po-hint">讀取失敗：${esc(error.message)}</td></tr>`;

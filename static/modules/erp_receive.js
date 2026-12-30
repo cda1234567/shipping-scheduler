@@ -2,6 +2,7 @@ import { apiJson, apiPost, esc, showToast } from "/static/modules/api.js";
 import { isEditAuthenticated, openEditAuthModal } from "/static/modules/edit_auth.js";
 import { decoratePoMailBadges, poMailSlot } from "/static/modules/po_mail_status.js";
 import { createOpenLinePicker } from "/static/modules/open_line_picker.js";
+import { CHECKING_TEXT, checkOutcome, isOutcomeUnknown, notWrittenText } from "/static/modules/erp_outcome.js";
 
 let _config = null;
 let _picker = null;
@@ -337,51 +338,11 @@ function overText(items) {
   return `以下明細收料量超過採購單剩餘量（剩餘量最多扣到 0）：\n${items.map(o => `・${o.po_no} #${o.row_no} ${o.part_number}：剩 ${fmt(o.qty_remain)}，收 ${fmt(o.qty)}`).join("\n")}\n\n仍要收料嗎？`;
 }
 
-const CHECK_INTERVAL_MS = 3000;
-const CHECK_LIMIT_MS = 120000; // 夠網站換新版重啟
-const CHECK_REQUEST_MS = 15000; // 單次查證最多等多久
-
-const RETRYABLE_4XX = [408, 429]; // 可能是中間代理回的，不代表本站拒絕
-
-// 只有 4xx（上面兩個除外）和本站自己回的 503（已 rollback）確定沒寫入；其他（連不上、502、524、500、commit 結果不確定）都要另外查
-function isOutcomeUnknown(error) {
-  if (!error.status) return true;
-  if (error.status < 500) return RETRYABLE_4XX.includes(error.status);
-  const detail = error.payload?.detail;
-  return error.status !== 503 || !detail || String(detail).includes("結果不確定");
-}
-
-function checkOnce(body) {
-  return Promise.race([
-    apiPost("/api/erp-receive/check", body),
-    new Promise((_, reject) => setTimeout(() => reject(new Error("查證逾時")), CHECK_REQUEST_MS)),
-  ]);
-}
-
 function showResult(kind, html) {
   const result = el("erp-receive-result");
   result.className = `erp-po-result is-${kind}`;
   result.innerHTML = html;
   result.hidden = false;
-}
-
-// 斷線後查證；連續兩次都查無才算沒寫入（避免送出的要求還在路上）。查不出來回 null
-async function checkOutcome(body) {
-  let misses = 0;
-  const deadline = Date.now() + CHECK_LIMIT_MS;
-  while (Date.now() < deadline) {
-    await new Promise(resolve => setTimeout(resolve, CHECK_INTERVAL_MS));
-    try {
-      const r = await checkOnce(body);
-      if (r.status === "written") return r;
-      misses = r.status === "not_written" ? misses + 1 : 0;
-      if (misses >= 2) return r;
-    } catch (error) {
-      if (error.status && error.status < 500 && !RETRYABLE_4XX.includes(error.status)) return null;
-      misses = 0;
-    }
-  }
-  return null;
 }
 
 // 送出並回傳寫入結果；使用者取消或確定沒寫入時回 null（訊息已顯示）
@@ -396,16 +357,16 @@ async function submitReceive(body) {
 }
 
 async function resolveOutcome(body) {
-  showResult("pending", "⏳ 連線中斷，正在確認這張單有沒有寫進正航。網站可能正在更新，請稍等，先不要重新送出。");
-  const r = await checkOutcome(body);
-  if (r?.status === "written") return r;
-  if (r?.status === "not_written") {
-    showResult("error", `這張單沒有寫進正航，可以重新送出。${r.error ? `原因：${esc(r.error)}` : "剛才送出時連線中斷了。"}`);
-    return null;
+  showResult("pending", CHECKING_TEXT);
+  try {
+    const r = await checkOutcome(() => apiPost("/api/erp-receive/check", body));
+    if (r.status === "written") return r;
+    showResult("error", `這張單${esc(notWrittenText(r.error))}`);
+  } catch (error) {
+    hidePreview(); // 還不確定：收掉確認鈕，避免重複收料
+    showResult("error", `${esc(error.message)}<button type="button" class="btn btn-sm" id="btn-erp-receive-recheck">再查一次</button>`);
+    el("btn-erp-receive-recheck")?.addEventListener("click", () => { void recheckOutcome(body); });
   }
-  hidePreview(); // 還不確定：收掉確認鈕，避免重複收料
-  showResult("error", '還不能確定有沒有寫進正航，請先不要重新送出。<button type="button" class="btn btn-sm" id="btn-erp-receive-recheck">再查一次</button>');
-  el("btn-erp-receive-recheck")?.addEventListener("click", () => { void recheckOutcome(body); });
   return null;
 }
 

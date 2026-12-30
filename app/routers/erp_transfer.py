@@ -35,6 +35,15 @@ async def create(req: ErpTransferCreateRequest, request: Request):
         raise _http_error(exc) from None
 
 
+@router.post('/check')
+async def check(req: ErpTransferCreateRequest):
+    """送出後斷線時查證各批次有沒有寫進正航（不寫正航）；內容同 create。"""
+    try:
+        return await run_in_threadpool(erp_transfer.check, req.dict())
+    except Exception as exc:
+        raise _http_error(exc) from None
+
+
 @router.get('/history')
 async def history():
     return {'records': await run_in_threadpool(db.list_erp_transfers, '', 200)}

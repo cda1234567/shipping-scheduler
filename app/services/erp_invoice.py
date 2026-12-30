@@ -70,9 +70,10 @@ import re
 import socket
 from datetime import datetime, timedelta
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import erp_invoice_schema as schema
+from . import erp_outcome
 from . import erp_purchase as ep
 from . import erp_receive as er
 from . import erp_stock
@@ -95,6 +96,7 @@ DEFAULT_TARGET = "CHIComp13"
 ML_PRICE_DIGITS = 3  # comProdRec.MLPrice：1.56×32.215=50.255、0.27×32.215=8.698、1.7×32.215=54.766
 DEFAULT_AMOUNT_DIGITS = 3  # comCurrencySys 沒有 AmountDeciDigits 時（同一次收料）
 IDEMPOTENCY_SECONDS = 60
+TABLE = "erp_invoices"  # 本機紀錄表
 MAX_NUMBER_ATTEMPTS = er.MAX_NUMBER_ATTEMPTS
 SET_LATEST_OUT_DATE = False  # 公司3實單 LatestOutDate 維持 0，見模組說明
 _HINT = er._HINT
@@ -115,6 +117,14 @@ class InvoiceConfirmWarning(InvoiceValidationError):
 
     def __init__(self, items: List[Dict[str, Any]]):
         super().__init__("部分明細超開 S/C 剩餘量或庫存不足，請確認後再送出")
+        self.items = items
+
+
+class InvoiceRepeatWarning(InvoiceValidationError):
+    """最近已開過同一筆 S/C 明細，未帶 confirm_repeat=true 時不寫入並回報。"""
+
+    def __init__(self, items: List[Dict[str, Any]]):
+        super().__init__("最近已開過同一筆 S/C 明細，請確認後再送出")
         self.items = items
 
 
@@ -340,6 +350,7 @@ def normalize_request(raw: Dict[str, Any]) -> Dict[str, Any]:
         "exch_rate": exch_rate,
         "bill_serial": bill_serial,
         "confirm": raw.get("confirm") is True,
+        "confirm_repeat": raw.get("confirm_repeat") is True,
         "client_token": ep._text(raw.get("client_token"))[:80],
         "update_cost": update_cost_default() if raw.get("update_cost") is None else raw.get("update_cost") is True,
     }
@@ -990,8 +1001,9 @@ def _fingerprint(target: str, req: Dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
-def _write(req: Dict[str, Any], target: str, creds: Dict[str, Any], actor: str, client_ip: str) -> Dict[str, Any]:
-    """寫入正航（單一交易）。自動單號撞號時 rollback、重選單號再試，最多 MAX_NUMBER_ATTEMPTS 次；
+def _write(req: Dict[str, Any], target: str, creds: Dict[str, Any], actor: str, client_ip: str,
+           before_commit: Callable[[Dict[str, Any]], None]) -> Dict[str, Any]:
+    """寫入正航（單一交易）。commit 前一刻呼叫 before_commit（丟例外就 rollback）。自動單號撞號時 rollback、重選單號再試，最多 MAX_NUMBER_ATTEMPTS 次；
     使用者自填流水號撞號時直接 rollback 報錯，不換號、不重試。"""
     with ep._write_lock:
         wconn = ep._connect_write(creds)
@@ -1039,6 +1051,7 @@ def _write(req: Dict[str, Any], target: str, creds: Dict[str, Any], actor: str, 
                         raise ErpUnavailable(
                             f"單號連續 {MAX_NUMBER_ATTEMPTS} 次撞號，已 rollback、未寫入：{collisions[-1]}") from None
             plan["number_attempts"] = attempt
+            before_commit(_summary(plan, include_rows=False))
             try:
                 wconn.commit()
                 committed = True
@@ -1055,24 +1068,39 @@ def _write(req: Dict[str, Any], target: str, creds: Dict[str, Any], actor: str, 
     return {**_summary(plan, include_rows=False), "readback": readback, "number_attempts": plan["number_attempts"]}
 
 
+def _claim_keys(fp: str, token: str) -> List[str]:
+    return ["inv:" + fp] + ([_token_key(token)] if token else [])
+
+
+def _token_key(token: str) -> str:
+    return "inv-token:" + token
+
+
 def create_invoice(raw_req: Dict[str, Any], actor: str = "web", client_ip: str = "") -> Dict[str, Any]:
-    """建立 Invoice 並記錄本機紀錄（成功與失敗都記）。超開 / 庫存不足只是警告：帶 confirm=true 即寫入。"""
+    """建立 Invoice 並記錄本機紀錄（成功與失敗都記）。超開 / 庫存不足只是警告：帶 confirm=true 即寫入。
+    commit 前先存一筆待確認（pending）紀錄，斷線或重啟後才能照單號查出有沒有寫進正航。"""
     from .. import database as db
 
     req = normalize_request(raw_req)
     target, creds = resolve_target(req["target"])
     fp = _fingerprint(target, req)
-    if req["client_token"]:
-        prior = db.find_erp_invoice_by_token(req["client_token"])
-        if prior:
-            raise ep.DuplicateSubmitError(f"此次 Invoice 已建立（{prior['bill_no']}），已略過重複送出")
-    since = (local_now() - timedelta(seconds=IDEMPOTENCY_SECONDS)).isoformat(timespec="seconds")
-    recent = db.find_recent_erp_invoice(fp, since)
-    if recent:
-        raise ep.DuplicateSubmitError(f"相同內容的 Invoice 剛建立過（{recent['bill_no']}），已略過重複送出")
-    if not po_duplicates.claim("inv:" + fp):
+    keys = _claim_keys(fp, req["client_token"])
+    if not po_duplicates.claim(*keys):
         raise ep.DuplicateSubmitError("相同內容的 Invoice 正在建立中，請勿重複送出")
     try:
+        settled = _settle_pending(target, creds)
+        if req["client_token"]:
+            prior = db.find_erp_invoice_by_token(req["client_token"])
+            if prior:
+                raise ep.DuplicateSubmitError(f"此次 Invoice 已建立（{prior['bill_no']}），已略過重複送出")
+        since = (local_now() - timedelta(seconds=IDEMPOTENCY_SECONDS)).isoformat(timespec="seconds")
+        recent = db.find_recent_erp_invoice(fp, since)
+        if recent:
+            raise ep.DuplicateSubmitError(f"相同內容的 Invoice 剛建立過（{recent['bill_no']}），已略過重複送出")
+        # 剛查清的斷線 Invoice 使用者還沒看過，已確認過重複也要再問一次
+        repeats = _recent_repeats(target, req, settled, skip_known=req["confirm_repeat"])
+        if repeats:
+            raise InvoiceRepeatWarning(repeats)  # 尚未寫入任何東西
         base = {
             "target_db": target, "actor": actor, "client_ip": client_ip, "client_token": req["client_token"],
             "fingerprint": fp,
@@ -1080,36 +1108,98 @@ def create_invoice(raw_req: Dict[str, Any], actor: str = "web", client_ip: str =
                                        "price": None if l["price"] is None else str(l["price"])}
                                       for l in req["lines"]], ensure_ascii=False),
         }
+        invoice_id: Optional[int] = None
+
+        def log_pending(result: Dict[str, Any]) -> None:
+            nonlocal invoice_id
+            invoice_id = db.add_erp_invoice(_invoice_record(base, result))
+
         try:
-            result = _write(req, target, creds, actor, client_ip)
+            result = _write(req, target, creds, actor, client_ip, log_pending)
         except InvoiceConfirmWarning:
             raise
         except Exception as exc:
             message = ep._safe_message(exc, creds)
-            _safe_log(db, {**base, "status": "error", "error": message})
-            db.log_activity("erp_invoice_failed", f"{ep.target_label(target)}：{message}")
+            if invoice_id is None:  # 還沒走到 commit，確定沒寫入；有待確認紀錄 = commit 結果不確定，留給查證
+                erp_outcome.quietly(db.add_erp_invoice, {**base, "status": "error", "error": message})
+            erp_outcome.quietly(db.log_activity, "erp_invoice_failed", f"{ep.target_label(target)}：{message}")
             raise
-        t = result["totals"]
-        invoice_id = _safe_log(db, {
-            **base, "bill_no": result["bill_no"], "inv_date": result["inv_date"],
-            "customer_id": result["customer"]["id"], "customer_name": result["customer"]["name"],
-            "currency": result["currency"], "exch_rate": result["exch_rate"],
-            "lines_json": json.dumps(result["lines"], ensure_ascii=False), "sum_qty": t["sum_qty"],
-            "total": t["total"], "local_total": t["local_total"], "status": "ok"})
-        db.log_activity(
-            "erp_invoice_created",
+        # 正航已寫入：以下本機紀錄失敗都不可變成「寫入失敗」（留著 pending，之後查證會補成 ok）
+        erp_outcome.quietly(db.finish_erp_attempt, TABLE, invoice_id, "ok")
+        erp_outcome.quietly(
+            db.log_activity, "erp_invoice_created",
             f"{ep.target_label(target)} Invoice {result['bill_no']}，客戶 {result['customer']['id']}，"
-            f"{len(result['lines'])} 行，{result['currency']} {t['total']:g}（匯率 {result['exch_rate']:g}）")
+            f"{len(result['lines'])} 行，{result['currency']} {result['totals']['total']:g}（匯率 {result['exch_rate']:g}）")
         return {"ok": True, **result, "invoice_id": invoice_id}
     finally:
-        po_duplicates.release("inv:" + fp)
+        po_duplicates.release(*keys)
 
 
-def _safe_log(db, rec: Dict[str, Any]) -> Optional[int]:
+def _invoice_record(base: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
+    t = result["totals"]
+    return {
+        **base, "bill_no": result["bill_no"], "inv_date": result["inv_date"],
+        "customer_id": result["customer"]["id"], "customer_name": result["customer"]["name"],
+        "currency": result["currency"], "exch_rate": result["exch_rate"],
+        "lines_json": json.dumps(result["lines"], ensure_ascii=False), "sum_qty": t["sum_qty"],
+        "total": t["total"], "local_total": t["local_total"], "status": "pending"}
+
+
+def check_invoice(token: str) -> Dict[str, Any]:
+    """送出後斷線（網站重啟、逾時）時查證結果；不寫正航，只更新本機紀錄狀態。正航查不到就丟 ErpError。"""
+    token = ep._text(token)[:80]
+    if not token:
+        raise InvoiceValidationError("缺少送出識別碼，無法查證")
+    out = erp_outcome.check(TABLE, token, _token_key(token), lambda row: _settle(resolve_target(row["target_db"])[1], row))
+    row = out.pop("row", None)
+    if row:
+        out.update(target_label=ep.target_label(row["target_db"]), invoice_id=row["id"], bill_no=row["bill_no"],
+                   customer={"id": row["customer_id"], "name": row["customer_name"]},
+                   currency=row["currency"], totals={"total": row["total"]})
+    return out
+
+
+def _settle_pending(target: str, creds: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """新 Invoice 寫入前先查清之前斷線的，回傳查清後的紀錄；查不到正航就丟 ErpError，不往下寫。"""
+    from .. import database as db
+
+    with ep._write_lock:  # 等別人正在寫的那筆 commit 完，不會把寫到一半的當成沒寫入
+        return [_settle(creds, row) for row in db.list_pending_erp_attempts(TABLE, target)]
+
+
+def _recent_repeats(
+    target: str, req: Dict[str, Any], settled: List[Dict[str, Any]], skip_known: bool
+) -> List[Dict[str, Any]]:
+    """最近已開過的同一筆 S/C 明細（含剛查清的斷線 Invoice）。上次送出的回應沒收到時，重送會在這裡被看見。"""
+    from .. import database as db
+
+    since = (local_now() - timedelta(hours=er.REPEAT_WARNING_HOURS)).isoformat(timespec="seconds")
+    known = [] if skip_known else db.list_ok_erp_invoices_since(target, since)
+    rows = {r["id"]: r for r in settled + known if r["status"] == "ok"}
+    wanted = {(l["sc_no"], l["row_no"]) for l in req["lines"]}
+    return [{"bill_no": r["bill_no"], "created_at": r["created_at"], "sc_no": l["sc_no"], "row_no": l["sc_row"],
+             "part_number": l["prod_id"], "qty": l["qty"]}
+            for _, r in sorted(rows.items()) for l in json.loads(r["lines_json"]) if (l["sc_no"], l["sc_row"]) in wanted]
+
+
+def _settle(creds: Dict[str, Any], row: Dict[str, Any]) -> Dict[str, Any]:
+    """照待確認紀錄的單號到正航核對 Invoice 明細的 S/C 來源，把紀錄改成 ok 或 error。"""
+    wconn = ep._connect_write(creds)
     try:
-        return db.add_erp_invoice(rec)
-    except Exception:
-        return None  # 本機紀錄失敗不可蓋掉已完成的 ERP 結果
+        cur = wconn.cursor()
+        ep._check_db_name(cur, row["target_db"])
+        cur.execute(f"SELECT OriginBillNo, OriginRowNo FROM TraBillSub WHERE Flag = {INVOICE_FLAG} AND BillNo = %s",
+                    (row["bill_no"],))
+        got = {(ep._text(no), int(sc_row or 0)) for no, sc_row in cur.fetchall()}
+    except ErpError:
+        raise
+    except Exception as exc:
+        raise ErpUnavailable(f"ERP 查詢失敗：{ep._safe_message(exc, creds)}") from None
+    finally:
+        ep._close_quietly(wconn, rollback=True)
+    # 沒寫入時單號可能已被別張 Invoice 用掉，所以要比 S/C 來源；數量不比，寫入後可能在正航改過
+    written = bool(got & {(l["sc_no"], l["sc_row"]) for l in json.loads(row["lines_json"])})
+    return erp_outcome.finish(TABLE, row, written)
 
 
 def list_history(limit: int = 50) -> List[Dict[str, Any]]:

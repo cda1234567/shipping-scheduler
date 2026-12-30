@@ -17,7 +17,7 @@ import vm from 'node:vm';
 import { esc } from './static/modules/api.js';
 
 const fx = JSON.parse(fs.readFileSync('./tests/fixtures/erp_receive_preview_usd_convert.json', 'utf8'));
-const source = fs.readFileSync('./static/modules/erp_receive.js', 'utf8')
+const source = ['erp_outcome', 'erp_receive'].map(name => fs.readFileSync(`./static/modules/${name}.js`, 'utf8')).join('\n')
   .replace(/^import .*;\r?\n/gm, '')
   .replace(/^export /gm, '');
 

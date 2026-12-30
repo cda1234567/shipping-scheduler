@@ -178,7 +178,7 @@ def _transfer_conflict(order: dict, old_code: str, new_code: str) -> str:
 
     with db.get_conn() as conn:
         records = [dict(r) for r in conn.execute(
-            "SELECT batch_key, move_no, target_db FROM erp_transfers WHERE status='ok'"
+            "SELECT batch_key, move_no, target_db FROM erp_transfers WHERE status IN ('ok', 'pending')"
         ).fetchall()]
     for key, label in ((old_key, old_code), (new_key, new_code)):
         text = stp.key_text(key)

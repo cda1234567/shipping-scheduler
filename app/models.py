@@ -451,6 +451,11 @@ class ErpPoRequest(BaseModel):
     tax_mode: Optional[str] = None  # taxable 應稅 / exempt 免稅；空 = 依正航供應商 comCustTrade.TaxKind（0 應稅，非 0 免稅）
 
 
+class ErpOutcomeCheckRequest(BaseModel):
+    """送出後斷線，查這次送出有沒有寫進正航。"""
+    client_token: str
+
+
 class ErpPoTermsRequest(BaseModel):
     supplier_id: str
     parts: list[str] = []
@@ -460,6 +465,7 @@ class ErpPoCreateRequest(ErpPoRequest):
     confirm: bool = False
     allow_duplicate: bool = False  # 明細本站已開過時，使用者確認後才帶 true
     confirm_missing_postprocess: bool = False  # 鈞洋件有後段加工對應但加工件不在同一批時，使用者確認後才帶 true
+    client_token: str = ""  # 前端每張單產生一個，斷線後查證用
 
 
 
@@ -527,6 +533,7 @@ class ErpInvoiceRequest(BaseModel):
     inv_date: Optional[Union[int, str]] = None  # 發票日 yyyymmdd 或 YYYY-MM-DD，空 = 今天
     lines: list[ErpInvoiceLine]
     confirm: bool = False  # 超開 S/C 剩餘量或庫存不足時使用者確認後才帶 true
+    confirm_repeat: bool = False  # 近期開過同一筆 S/C 明細時，使用者確認後才帶 true
     client_token: str = ""  # 前端每次開啟預覽產生，防重複送出
     update_cost: Optional[bool] = None  # 是否扣總成本；空 = 環境變數 ERP_INVOICE_UPDATE_COST（預設 1）
     exch_rate: Optional[float] = None  # 本次發票匯率；空 = 正航幣別檔 BuyInRate
@@ -552,6 +559,7 @@ class ShortagePoCreateRequest(ShortagePoRequest):
     confirm: bool = False
     allow_duplicate: bool = False
     confirm_missing_postprocess: bool = False
+    client_token: str = ""  # 前端每次送出產生一個，斷線後查證用
 
 
 # ── 轉換料 A→B ────────────────────────────────────────────────────────────────

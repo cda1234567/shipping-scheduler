@@ -90,7 +90,7 @@ export function resultHtml(response, codeOf) {
   return `<ul>${lines.join("")}</ul>`;
 }
 
-const STATUS = { ok: "已開", error: "失敗", deleted: "正航已刪" };
+const STATUS = { ok: "已開", pending: "待確認", error: "失敗", deleted: "正航已刪" };
 
 export function renderHistory(records) {
   if (!records.length) return "<p>還沒有調撥紀錄。</p>";

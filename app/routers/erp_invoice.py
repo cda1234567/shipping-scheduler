@@ -3,7 +3,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 
-from ..models import ErpInvoicePrintRequest, ErpInvoiceRequest
+from ..models import ErpInvoicePrintRequest, ErpInvoiceRequest, ErpOutcomeCheckRequest
 from ..services import erp_invoice, erp_invoice_print, erp_purchase
 from ..services.erp_stock import ErpError, ErpNotConfigured, ErpUnavailable
 
@@ -55,7 +55,19 @@ async def invoice_create(req: ErpInvoiceRequest, request: Request):
     except erp_invoice.InvoiceConfirmWarning as exc:
         # 200 + confirm_warning：沒有寫入任何東西，前端確認後帶 confirm=true 重送
         return {"ok": False, "confirm_warning": exc.items}
+    except erp_invoice.InvoiceRepeatWarning as exc:
+        # 200 + repeat_warning：沒有寫入任何東西，前端確認後帶 confirm_repeat=true 重送
+        return {"ok": False, "repeat_warning": exc.items}
     except Exception as exc:  # 已記錄 error 紀錄；統一回應，不洩漏細節
+        raise _http_error(exc) from None
+
+
+@router.post("/check")
+async def invoice_check(req: ErpOutcomeCheckRequest):
+    """送出後斷線時查證有沒有寫進正航（不寫正航）。"""
+    try:
+        return await run_in_threadpool(erp_invoice.check_invoice, req.client_token)
+    except ErpError as exc:
         raise _http_error(exc) from None
 
 

@@ -1,6 +1,7 @@
 import { apiJson, apiPost, esc, showToast } from "/static/modules/api.js";
 import { isEditAuthenticated, openEditAuthModal } from "/static/modules/edit_auth.js";
 import { createOpenLinePicker } from "/static/modules/open_line_picker.js";
+import { CHECKING_TEXT, checkOutcome, isOutcomeUnknown, notWrittenText } from "/static/modules/erp_outcome.js";
 
 // 開 Invoice：由 S/C（外銷訂單）開立 ST- Invoice。依客戶鎖定，數量預帶 S/C 未完成量，可改數量 / 單價。
 
@@ -291,6 +292,85 @@ function confirmText(items) {
     : `・${o.sc_no} #${o.row_no} ${o.part_number}：未完成 ${fmt(o.qty_remain)}，開 ${fmt(o.qty)}（剩餘量會變負）`)).join("\n")}\n\n仍要開立嗎？`;
 }
 
+function repeatText(items) {
+  return `最近已經開過同一筆 S/C 明細：\n${items.map(o => `・${o.sc_no} #${o.row_no} ${o.part_number}：${String(o.created_at).slice(0, 16).replace("T", " ")} 開 ${fmt(o.qty)}，Invoice ${o.bill_no}`).join("\n")}\n\n如果上次送出時斷線，可能就是這一張。確定還要再開一次嗎？`;
+}
+
+function showResult(kind, html) {
+  const result = el("erp-invoice-result");
+  result.className = `erp-po-result is-${kind}`;
+  result.innerHTML = html;
+  result.hidden = false;
+}
+
+// 送出並回傳寫入結果；使用者取消或確定沒寫入時回 null（訊息已顯示）
+async function submitInvoice(body) {
+  let payload = body;
+  try {
+    for (;;) {
+      const r = await apiPost("/api/erp-invoice/create", payload);
+      // 後端沒有寫入任何東西；使用者確認後才帶旗標重送
+      if (r.repeat_warning) {
+        if (!window.confirm(repeatText(r.repeat_warning))) break;
+        payload = { ...payload, confirm_repeat: true };
+      } else if (r.confirm_warning) {
+        if (!window.confirm(confirmText(r.confirm_warning))) break;
+        payload = { ...payload, confirm: true };
+      } else {
+        return r;
+      }
+    }
+    showToast("已取消，未寫入");
+  } catch (error) {
+    if (isOutcomeUnknown(error)) return resolveOutcome(body.client_token);
+    showResult("error", `${error.status === 409 ? "⚠ 這次沒有送出：" : "❌ 寫入失敗："}${esc(error.message)}`);
+  }
+  return null;
+}
+
+async function resolveOutcome(token) {
+  showResult("pending", CHECKING_TEXT);
+  try {
+    const r = await checkOutcome(() => apiPost("/api/erp-invoice/check", { client_token: token }));
+    if (r.status === "written") return r;
+    showResult("error", `這張 Invoice ${esc(notWrittenText(r.error))}`);
+  } catch (error) {
+    hidePreview(); // 還不確定：收掉確認鈕，避免重複開立
+    const picked = pickedState();
+    showResult("error", `${esc(error.message)}<button type="button" class="btn btn-sm" id="btn-erp-invoice-recheck">再查一次</button>`);
+    el("btn-erp-invoice-recheck")?.addEventListener("click", () => { void recheckOutcome(token, picked); });
+  }
+  return null;
+}
+
+async function recheckOutcome(token, picked) {
+  if (_busy || !requireEdit()) return;
+  _busy = true;
+  try {
+    const r = await resolveOutcome(token);
+    if (r) await finishCreate(r, pickedState() === picked);
+  } finally {
+    _busy = false;
+    void refreshHistory();
+  }
+}
+
+function pickedState() {
+  return JSON.stringify(_picker.getSelection().map(s => [s.line.sc_no, s.line.row_no, s.qty, s.price]));
+}
+
+// clearPicks = false：等查證時使用者已經在勾下一張，不可清掉
+async function finishCreate(r, clearPicks = true) {
+  showResult("ok", `✅ 已寫入 ${esc(r.target_label)}：Invoice <strong class="mono">${esc(r.bill_no)}</strong>，客戶 ${esc(r.customer.id)}，${esc(r.currency)} ${fmt(r.totals.total)}${r.closed_scs?.length ? `　已結案 S/C：${esc(r.closed_scs.join("、"))}` : ""} <button class="btn btn-sm" id="btn-erp-invoice-print-created" type="button">列印 ${esc(r.bill_no)}</button>`);
+  el("btn-erp-invoice-print-created")?.addEventListener("click", event => printInvoice(r.bill_no, event.currentTarget));
+  if (clearPicks) {
+    hidePreview();
+    _picker.clear();
+  }
+  showToast(`已開立 Invoice ${r.bill_no}`, { tone: "success" });
+  try { await _picker.reload(); } catch (error) { showToast(`Invoice 已寫入，但明細更新失敗：${error.message}`, { tone: "error" }); }
+}
+
 async function handleCreate() {
   if (_busy || !requireEdit()) return;
   let body;
@@ -321,25 +401,9 @@ async function handleCreate() {
   _busy = true;
   const btn = el("btn-erp-invoice-create");
   if (btn) btn.disabled = true;
-  const result = el("erp-invoice-result");
   try {
-    let r = await apiPost("/api/erp-invoice/create", body);
-    if (r.confirm_warning) {
-      if (!window.confirm(confirmText(r.confirm_warning))) { showToast("已取消，未寫入"); return; }
-      r = await apiPost("/api/erp-invoice/create", { ...body, confirm: true });
-    }
-    result.className = "erp-po-result is-ok";
-    result.innerHTML = `✅ 已寫入 ${esc(r.target_label)}：Invoice <strong class="mono">${esc(r.bill_no)}</strong>，客戶 ${esc(r.customer.id)}，${esc(r.currency)} ${fmt(r.totals.total)}${r.closed_scs?.length ? `　已結案 S/C：${esc(r.closed_scs.join("、"))}` : ""} <button class="btn btn-sm" id="btn-erp-invoice-print-created" type="button">列印 ${esc(r.bill_no)}</button>`;
-    result.hidden = false;
-    el("btn-erp-invoice-print-created")?.addEventListener("click", event => printInvoice(r.bill_no, event.currentTarget));
-    hidePreview();
-    _picker.clear();
-    await _picker.reload();
-    showToast(`已開立 Invoice ${r.bill_no}`, { tone: "success" });
-  } catch (error) {
-    result.className = "erp-po-result is-error";
-    result.textContent = `❌ 寫入失敗：${error.message}`;
-    result.hidden = false;
+    const r = await submitInvoice(body);
+    if (r) await finishCreate(r);
   } finally {
     _busy = false;
     if (btn) btn.disabled = false;
@@ -358,7 +422,7 @@ async function refreshHistory() {
         <td class="mono">${ok ? esc(o.bill_no) : "—"}</td><td>${esc(o.target_db)}</td>
         <td>${esc(o.customer_id)} ${esc(o.customer_name)}</td>
         <td class="num">${ok ? `${esc(o.currency)} ${fmt(o.total)}` : "—"}</td><td class="num">${ok ? fmt(o.exch_rate) : "—"}</td>
-        <td>${ok ? "成功" : `<span title="${esc(o.error)}">失敗：${esc(String(o.error).slice(0, 40))}</span>`}</td>
+        <td>${ok ? "成功" : o.status === "pending" ? `待確認，請到正航核對 ${esc(o.bill_no)}` : `<span title="${esc(o.error)}">失敗：${esc(String(o.error).slice(0, 40))}</span>`}</td>
         <td>${ok && printUrl(o.bill_no) ? `<button class="btn btn-sm" type="button" data-print-bill="${esc(o.bill_no)}">列印</button> <a class="btn btn-sm btn-secondary" href="${esc(printUrl(o.bill_no))}" target="_blank" rel="noopener">預覽</a>` : ""}</td></tr>`;
     }).join("") : '<tr><td colspan="8" class="erp-po-hint">尚無紀錄</td></tr>';
   } catch (error) {

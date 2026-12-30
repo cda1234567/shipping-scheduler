@@ -1,7 +1,8 @@
 import { apiJson, apiPost, esc, showToast } from "/static/modules/api.js";
 import { isEditAuthenticated, openEditAuthModal } from "/static/modules/edit_auth.js";
 import { decoratePoMailBadges, poMailSlot } from "/static/modules/po_mail_status.js";
-import { allocationText, duplicateWarningText, moqHintText, postprocessWarningText, refreshErpPurchaseHistory } from "/static/modules/erp_purchase.js";
+import { allocationText, duplicateWarningText, moqHintText, newToken, postprocessWarningText, refreshErpPurchaseHistory } from "/static/modules/erp_purchase.js";
+import { CHECKING_TEXT, checkOutcome, isOutcomeUnknown } from "/static/modules/erp_outcome.js";
 
 const CATEGORY_LABELS = { smt: "打件", backend: "後段" };
 const SOURCE_LABELS = { master: "主檔", last_po: "最近採購", none: "未設定", manual: "手動" };
@@ -884,55 +885,95 @@ async function handleCreate() {
     if (!window.confirm(`以下料號本站已經開過採購單：\n${text}\n\n仍要再開一次嗎？`)) return;
     confirmedDuplicate = true;
   }
+  const body = {
+    groups, order_ids: _listOrderIds, confirm: true, client_token: newToken(), ...(confirmedDuplicate ? { allow_duplicate: true } : {}),
+  };
   setBusy(true);
-  const out = el("shortage-po-result");
   try {
-    let payload = { groups, order_ids: _listOrderIds, confirm: true, ...(confirmedDuplicate ? { allow_duplicate: true } : {}) };
-    let data = await apiPost("/api/shortage-po/create", payload);
-    if (data.postprocess_warning?.length) {
-      // 後端沒有寫入任何東西；確認後才帶 confirm_missing_postprocess 重送
-      if (!window.confirm(`${postprocessWarningText(data.postprocess_warning)}\n\n仍要只開這些採購單嗎？`)) {
-        out.className = "shortage-po-result is-error";
-        out.textContent = "已取消：鈞洋件的後段加工件不在這批採購單中，未寫入。";
-        out.hidden = false;
-        return;
-      }
-      payload = { ...payload, confirm_missing_postprocess: true };
-      data = await apiPost("/api/shortage-po/create", payload);
-    }
-    if (data.duplicate_warning) {
-      // 後端沒有寫入任何東西；確認後才帶 allow_duplicate 重送
-      if (!window.confirm(duplicateWarningText(data.duplicate_warning))) {
-        out.className = "shortage-po-result is-error";
-        out.textContent = "已取消：明細在本站已開過採購單，未寫入。";
-        out.hidden = false;
-        return;
-      }
-      data = await apiPost("/api/shortage-po/create", { ...payload, allow_duplicate: true });
-    }
-    const results = data.results || [];
-    out.innerHTML = resultHtml(results);
-    void decoratePoMailBadges(out);
-    out.className = `shortage-po-result ${results.every(r => r.ok) ? "is-ok" : "is-error"}`;
-    out.hidden = false;
-    const bills = billsBySupplierPart(results);
-    for (const row of checkedRows()) {
-      const bill = bills.get(`${row.supplierId.trim().toLowerCase()}|${String(row.part).trim().toUpperCase()}`);
-      if (bill) { row.doneBill = bill; row.checked = false; }
-    }
-    resetPreview();
-    renderGroups();
-    const okN = results.filter(r => r.ok).length;
-    showToast(`已建立 ${okN} 張採購單${okN < results.length ? `，${results.length - okN} 張失敗` : ""}`,
-      { tone: okN === results.length ? "success" : "error", sticky: okN < results.length });
-  } catch (error) {
-    out.className = "shortage-po-result is-error";
-    out.textContent = `❌ 寫入失敗：${error.message}`;
-    out.hidden = false;
+    const results = await submitGroups(body);
+    if (results) finishCreate(results);
   } finally {
     setBusy(false);
     void refreshErpPurchaseHistory();
   }
+}
+
+function showResult(kind, html) {
+  const out = el("shortage-po-result");
+  out.className = `shortage-po-result is-${kind}`;
+  out.innerHTML = html;
+  out.hidden = false;
+}
+
+// 送出並回傳各張結果；使用者取消、失敗或還不確定時回 null（訊息已顯示）
+async function submitGroups(body) {
+  let payload = body;
+  try {
+    for (;;) {
+      const data = await apiPost("/api/shortage-po/create", payload);
+      // 後端沒有寫入任何東西；使用者確認後才帶旗標重送
+      if (data.postprocess_warning?.length) {
+        if (!window.confirm(`${postprocessWarningText(data.postprocess_warning)}\n\n仍要只開這些採購單嗎？`)) {
+          showResult("error", "已取消：鈞洋件的後段加工件不在這批採購單中，未寫入。");
+          return null;
+        }
+        payload = { ...payload, confirm_missing_postprocess: true };
+      } else if (data.duplicate_warning) {
+        if (!window.confirm(duplicateWarningText(data.duplicate_warning))) {
+          showResult("error", "已取消：明細在本站已開過採購單，未寫入。");
+          return null;
+        }
+        payload = { ...payload, allow_duplicate: true };
+      } else {
+        const results = data.results || [];
+        return results.some(r => r.pending) ? resolveOutcome(body) : results;
+      }
+    }
+  } catch (error) {
+    if (isOutcomeUnknown(error)) return resolveOutcome(body);
+    showResult("error", `${error.status === 409 ? "⚠ 這次沒有送出：" : "❌ 寫入失敗："}${esc(error.message)}`);
+    return null;
+  }
+}
+
+// 斷線後查證每一張有沒有寫進正航；查不出來時收掉預覽，避免重複開單
+async function resolveOutcome(body) {
+  showResult("pending", CHECKING_TEXT);
+  try {
+    return (await checkOutcome(() => apiPost("/api/shortage-po/check", body))).results;
+  } catch (error) {
+    resetPreview();
+    showResult("error", `${esc(error.message)}<button type="button" class="btn btn-sm" id="btn-shortage-po-recheck">再查一次</button>`);
+    el("btn-shortage-po-recheck")?.addEventListener("click", () => { void recheckOutcome(body); });
+    return null;
+  }
+}
+
+async function recheckOutcome(body) {
+  if (_busy || !requireEdit()) return;
+  setBusy(true);
+  try {
+    const results = await resolveOutcome(body);
+    if (results) finishCreate(results);
+  } finally {
+    setBusy(false);
+    void refreshErpPurchaseHistory();
+  }
+}
+
+function finishCreate(results) {
+  showResult(results.every(r => r.ok) ? "ok" : "error", resultHtml(results));
+  void decoratePoMailBadges(el("shortage-po-result"));
+  const bills = billsBySupplierPart(results);
+  for (const row of checkedRows()) {
+    const bill = bills.get(`${row.supplierId.trim().toLowerCase()}|${String(row.part).trim().toUpperCase()}`);
+    if (bill) { row.doneBill = bill; row.checked = false; }
+  }
+  resetPreview();
+  renderGroups();
+  const okN = results.filter(r => r.ok).length;
+  showToast(`已建立 ${okN} 張採購單${okN < results.length ? `，${results.length - okN} 張失敗` : ""}`,
+    { tone: okN === results.length ? "success" : "error", sticky: okN < results.length });
 }
 
 // ── 對外 ────────────────────────────────────────────────────────────────────

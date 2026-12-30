@@ -3,7 +3,7 @@
 - 已開過的判斷（find_matches）：
   * 這行綁了訂單、之前那張採購單的同料號也綁了訂單 → 訂單有交集才算已開；
   * 這行綁了訂單、之前那張沒綁訂單（manual / MOQ 進位等非訂單分配）→ 只看料號，且限 PART_ALONE_DAYS 天內（避免舊的手動單永遠擋住）；
-  * 這行沒綁訂單（手動開採購單）→ 同供應商、同料號、「今天」已開過才算。
+  * 這行沒綁訂單（手動開採購單）→ 同供應商、同料號、MANUAL_DAYS 天內已開過才算（斷線後隔天重送也擋得到）。
 - 防連點（fingerprint）：同公司、同供應商、同明細（料號 / 數量 / 單價 / 預計進貨日）在 IDEMPOTENCY_SECONDS 秒內
   已建立成功，或相同內容正在建立中，一律拒絕，即使 allow_duplicate 也一樣。
 本模組讀寫本機 SQLite；load_prior 另以唯讀 SELECT 查正航，正航已刪的單（或同單號換了供應商 / 料號）不算已開。
@@ -23,6 +23,7 @@ from .local_time import local_now
 logger = logging.getLogger(__name__)
 
 PART_ALONE_DAYS = 30
+MANUAL_DAYS = 3
 IDEMPOTENCY_SECONDS = 60
 RECENT_LIMIT = 500
 
@@ -119,29 +120,45 @@ def find_matches(
         prior_ids = set(e.get("order_ids") or [])
         if current and prior_ids:
             ok = bool(current & prior_ids)
-        elif current:
-            d = _day(e.get("date"))
-            ok = d is not None and 0 <= (today - d).days <= PART_ALONE_DAYS
         else:
-            ok = str(e.get("supplier_id") or "").strip() == supplier and e.get("date") == today.isoformat()
+            d = _day(e.get("date"))
+            limit = PART_ALONE_DAYS if current else MANUAL_DAYS
+            ok = d is not None and 0 <= (today - d).days <= limit
+            if not current:
+                ok = ok and str(e.get("supplier_id") or "").strip() == supplier
         if ok:
             matches.append({k: e[k] for k in ("bill_no", "date", "qty", "supplier_id")})
     return matches
 
 
-def find_duplicates(req: Dict[str, Any], target: str, today: Optional[date] = None) -> List[Dict[str, Any]]:
-    """req 為 erp_purchase.normalize_request 的結果。回傳已開過的明細 [{line_no, part_number, qty, supplier_id, matches}]。"""
+def find_duplicates(
+    req: Dict[str, Any], target: str, today: Optional[date] = None, lost: Iterable[Dict[str, Any]] = ()
+) -> List[Dict[str, Any]]:
+    """req 為 erp_purchase.normalize_request 的結果。lost = 剛查出其實有寫入的斷線採購單：使用者沒看過結果，
+    同供應商、同料號就算已開，不限日期和訂單。回傳已開過的明細 [{line_no, part_number, qty, supplier_id, matches}]。"""
     prior = load_prior(target, [l["part_number"] for l in req["lines"]])
     found = []
     for i, line in enumerate(req["lines"], 1):
         ids = [a["order_id"] for a in line.get("allocations") or [] if a.get("order_id")]
         matches = find_matches(prior.get(_norm(line["part_number"]), []), ids, req["supplier_id"], today)
+        seen = {m["bill_no"] for m in matches}
+        matches += [m for m in _lost_matches(lost, line["part_number"], req["supplier_id"]) if m["bill_no"] not in seen]
         if matches:
             found.append({
                 "line_no": i, "part_number": line["part_number"], "qty": float(line["qty"]),
                 "supplier_id": req["supplier_id"], "matches": matches,
             })
     return found
+
+
+def _lost_matches(lost: Iterable[Dict[str, Any]], part: Any, supplier_id: Any) -> List[Dict[str, Any]]:
+    out = []
+    for row in lost:
+        qty = [float(l["qty"]) for l in json.loads(row["lines_json"]) if _norm(l["part_number"]) == _norm(part)]
+        if qty and _norm(row["supplier_id"]) == _norm(supplier_id):
+            out.append({"bill_no": row["bill_no"], "date": str(row["created_at"])[:10], "qty": sum(qty),
+                        "supplier_id": row["supplier_id"]})
+    return out
 
 
 # ── 防連點 / 冪等 ─────────────────────────────────────────────────────────
@@ -194,12 +211,12 @@ def recent_identical(target: str, req: Dict[str, Any], now: Optional[datetime] =
     return None
 
 
-def claim(fp: str) -> bool:
-    """相同內容正在建立中則回 False。"""
+def claim(*keys: str) -> bool:
+    """任一個正在建立中則回 False，且一個都不佔用。"""
     with _INFLIGHT_LOCK:
-        if fp in _INFLIGHT:
+        if _INFLIGHT.intersection(keys):
             return False
-        _INFLIGHT.add(fp)
+        _INFLIGHT.update(keys)
         return True
 
 
@@ -208,6 +225,6 @@ def is_inflight(fp: str) -> bool:
         return fp in _INFLIGHT
 
 
-def release(fp: str) -> None:
+def release(*keys: str) -> None:
     with _INFLIGHT_LOCK:
-        _INFLIGHT.discard(fp)
+        _INFLIGHT.difference_update(keys)

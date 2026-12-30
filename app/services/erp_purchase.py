@@ -23,7 +23,7 @@ import threading
 from contextlib import contextmanager
 from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from . import erp_stock
 from .customer_supplied import CUSTOMER_SUPPLIED_SUFFIX, is_customer_supplied
@@ -67,6 +67,8 @@ PROD_WRITE_FLAG_ENV = "ERP_ALLOW_PROD_WRITE_CHICOMP03"
 PROD_PO_FLAG_ENV = "ERP_ALLOW_PROD_PO_CHICOMP03"
 CURRENCY_LABELS = {"NTD": "台幣", "USD": "美金"}
 
+TABLE = "erp_purchase_orders"  # 本機紀錄表
+MAX_TOKEN = 100
 _write_lock = threading.Lock()  # 同一程序內一次只寫一張，避免單號競爭
 
 
@@ -1562,7 +1564,9 @@ def _verify_change_log(wcur, bill_no: str) -> None:
         raise PoSchemaError("寫入後讀回不到採購單異動紀錄（comChangeLog），已 rollback")
 
 
-def _write(req: Dict[str, Any], target: str, creds: Dict[str, Any], actor: str = "web", client_ip: str = "") -> Dict[str, Any]:
+def _write(req: Dict[str, Any], target: str, creds: Dict[str, Any], actor: str, client_ip: str,
+           before_commit: Callable[[Dict[str, Any]], None]) -> Dict[str, Any]:
+    """寫入正航（單一交易）。commit 前一刻呼叫 before_commit（丟例外就 rollback）。"""
     now = local_now()
     today = date_to_int(now.date())
     with _write_lock, _source_session() as src:
@@ -1579,6 +1583,7 @@ def _write(req: Dict[str, Any], target: str, creds: Dict[str, Any], actor: str =
             _verify(wcur, plan)
             _verify_change_log(wcur, plan["bill_no"])
             _check_db_name(wcur, target)
+            before_commit(_summary(plan, target, req))
             try:
                 wconn.commit()
                 committed = True
@@ -1597,34 +1602,103 @@ def _write(req: Dict[str, Any], target: str, creds: Dict[str, Any], actor: str =
 
 def create_po(raw_req: Dict[str, Any], actor: str = "web", client_ip: str = "", kind: str = "") -> Dict[str, Any]:
     """建立採購單並記錄本機紀錄（成功 / 失敗嘗試都記）。需 confirm=True。"""
-    from .. import database as db
-
     if raw_req.get("confirm") is not True:
         raise PoValidationError("需確認後才會寫入正航（confirm=true）")
     req = normalize_request(raw_req)
     target, creds = _require_available(kind)
     from . import po_duplicates
 
-    fp = po_duplicates.fingerprint(target, req)
-    recent = po_duplicates.recent_identical(target, req)
-    if recent:
-        raise DuplicateSubmitError(
-            f"相同內容的採購單 {recent['bill_no']} 在 {recent['seconds_ago']} 秒前已建立，已略過重複送出"
-        )
-    if raw_req.get("allow_duplicate") is not True:
-        dups = po_duplicates.find_duplicates(req, target)
-        if dups:
-            raise DuplicateWarning(dups)
-    if not po_duplicates.claim(fp):
+    token = _text(raw_req.get("client_token"))[:MAX_TOKEN]
+    keys = [po_duplicates.fingerprint(target, req)] + ([_token_key(token)] if token else [])
+    if not po_duplicates.claim(*keys):
         raise DuplicateSubmitError("相同內容的採購單正在建立中，請勿重複送出")
     try:
-        return _create_checked(req, target, creds, actor, client_ip)
+        lost = settle_pending(target)
+        prior = next((r for r in _attempts(token) if r["status"] == "ok"), None)
+        if prior:
+            raise DuplicateSubmitError(f"此次採購單已建立（{prior['bill_no']}），已略過重複送出")
+        recent = po_duplicates.recent_identical(target, req)
+        if recent:
+            raise DuplicateSubmitError(
+                f"相同內容的採購單 {recent['bill_no']} 在 {recent['seconds_ago']} 秒前已建立，已略過重複送出"
+            )
+        # 剛查出之前斷線的單其實有寫入：使用者確認「可以重複」時還沒看過那張，要再問一次
+        if raw_req.get("allow_duplicate") is not True or lost:
+            dups = po_duplicates.find_duplicates(req, target, lost=lost)
+            if dups:
+                raise DuplicateWarning(dups)
+        return _create_checked(req, target, creds, actor, client_ip, token)
     finally:
-        po_duplicates.release(fp)
+        po_duplicates.release(*keys)
 
 
-def _create_checked(req: Dict[str, Any], target: str, creds: Dict[str, Any], actor: str, client_ip: str) -> Dict[str, Any]:
+def _token_key(token: str) -> str:
+    return "po-token:" + token
+
+
+def _attempts(token: str) -> List[Dict[str, Any]]:
     from .. import database as db
+
+    return db.list_erp_attempts(TABLE, token)
+
+
+def settle_pending(target: str) -> List[Dict[str, Any]]:
+    """寫入前先查清之前斷線的採購單，回傳其中查出已寫入的紀錄。查不到正航就丟 ErpError，不往下寫。"""
+    from .. import database as db
+
+    with _write_lock:  # 等別人正在寫的那筆 commit 完，不會把寫到一半的當成沒寫入
+        rows = [settle(row) for row in db.list_pending_erp_attempts(TABLE, target)]
+    return [row for row in rows if row["status"] == "ok"]
+
+
+def settle(row: Dict[str, Any]) -> Dict[str, Any]:
+    """照待確認紀錄的單號到正航核對供應商和料號，把紀錄改成 ok 或 error。"""
+    from . import erp_bill_exists, erp_outcome
+
+    alive = erp_bill_exists.po_line_keys(row["target_db"], [row["bill_no"]])
+    if alive is None:
+        raise ErpUnavailable("連不上正航，無法確認之前斷線的採購單有沒有寫入，請稍後再試")
+    lines = json.loads(row["lines_json"])
+    # 沒寫入時單號可能已被別張單用掉，所以要比供應商和料號；數量不比，寫入後可能在正航改過
+    expected = {(row["bill_no"].strip().upper(), row["supplier_id"].strip().upper(), l["part_number"].strip().upper())
+                for l in lines}
+    row = erp_outcome.finish(TABLE, row, bool(alive & expected))
+    if row["status"] == "ok" and row["first"]:
+        _save_allocations(row["id"], row["bill_no"], row["target_db"], lines)
+    return row
+
+
+def check_po(token: str) -> Dict[str, Any]:
+    """送出後斷線（網站重啟、逾時）時查證結果；不寫正航，只更新本機紀錄狀態。正航查不到就丟 ErpError。"""
+    from . import erp_outcome
+
+    token = _text(token)[:MAX_TOKEN]
+    if not token:
+        raise PoValidationError("缺少送出識別碼，無法查證")
+    out = erp_outcome.check(TABLE, token, _token_key(token), settle)
+    row = out.pop("row", None)
+    if row:
+        out.update(written_summary(row))
+    return out
+
+
+def written_summary(row: Dict[str, Any]) -> Dict[str, Any]:
+    """已寫入的本機紀錄 → 與 create_po 回應相同的欄位（查證後畫面顯示用）。"""
+    lines = json.loads(row["lines_json"])
+    return {
+        "bill_no": row["bill_no"], "target_label": target_label(row["target_db"]),
+        "supplier": {"id": row["supplier_id"], "name": row["supplier_name"]}, "lines": lines,
+        "currency": lines[0]["currency"],
+        "totals": {k: row[k] for k in ("sum_qty", "sum_amount", "sum_tax", "total")},
+    }
+
+
+def _create_checked(
+    req: Dict[str, Any], target: str, creds: Dict[str, Any], actor: str, client_ip: str, token: str
+) -> Dict[str, Any]:
+    """commit 前先存一筆待確認（pending）紀錄，斷線或重啟後才能照單號查出有沒有寫進正航。"""
+    from .. import database as db
+    from .erp_outcome import quietly
 
     base_log = {
         "target_db": target,
@@ -1632,59 +1706,64 @@ def _create_checked(req: Dict[str, Any], target: str, creds: Dict[str, Any], act
         "remark": req["remark"],
         "actor": actor,
         "client_ip": client_ip,
+        "client_token": token,
         "lines_json": json.dumps(
             [{"part_number": l["part_number"], "qty": str(l["qty"]), "price": str(l["price"]),
               "pre_in_date": l["pre_in_date"], "currency": l.get("currency") or ""} for l in req["lines"]],
             ensure_ascii=False,
         ),
     }
+    po_id: Optional[int] = None
+
+    def log_pending(result: Dict[str, Any]) -> None:
+        nonlocal po_id
+        totals = result["totals"]
+        # 訂單分配的來源一起存進明細：斷線後查證為已寫入時，才能補存分配
+        lines = [{**l, "allocations": [{**a, "source": req["alloc_source"]} for a in l["allocations"]]}
+                 for l in result["lines"]]
+        po_id = db.add_erp_purchase_order({
+            **base_log, "bill_no": result["bill_no"], "supplier_id": result["supplier"]["id"],
+            "supplier_name": result["supplier"]["name"], "lines_json": json.dumps(lines, ensure_ascii=False),
+            "sum_qty": totals["sum_qty"], "sum_amount": totals["sum_amount"], "sum_tax": totals["sum_tax"],
+            "total": totals["total"], "status": "pending",
+        })
+
     try:
-        result = _write(req, target, creds, actor, client_ip)
+        result = _write(req, target, creds, actor, client_ip, log_pending)
     except Exception as exc:
         message = _safe_message(exc, creds)
-        _safe_log(db, {**base_log, "status": "error", "error": message})
-        db.log_activity("erp_po_failed", f"{target_label(target)} 供應商 {req['supplier_id']}：{message}")
+        if po_id is None:  # 還沒走到 commit，確定沒寫入；有待確認紀錄 = commit 結果不確定，留給查證
+            quietly(db.add_erp_purchase_order, {**base_log, "status": "error", "error": message})
+        quietly(db.log_activity, "erp_po_failed", f"{target_label(target)} 供應商 {req['supplier_id']}：{message}")
         raise
-    totals = result["totals"]
-    po_id = _safe_log(db, {
-        **base_log,
-        "bill_no": result["bill_no"],
-        "supplier_name": result["supplier"]["name"],
-        "lines_json": json.dumps(result["lines"], ensure_ascii=False),
-        "sum_qty": totals["sum_qty"],
-        "sum_amount": totals["sum_amount"],
-        "sum_tax": totals["sum_tax"],
-        "total": totals["total"],
-        "status": "ok",
-    })
-    _safe_save_allocations(db, po_id, result, req["alloc_source"])
-    db.log_activity(
-        "erp_po_created",
+    # 正航已寫入：以下本機紀錄失敗都不可變成「寫入失敗」（留著 pending，之後查證會補成 ok）
+    quietly(_finish_written, po_id, result, req["alloc_source"])
+    quietly(
+        db.log_activity, "erp_po_created",
         f"{target_label(target)} 採購單 {result['bill_no']}，供應商 {result['supplier']['id']}，"
-        f"{len(result['lines'])} 行，含稅合計 {totals['total']:.0f}",
+        f"{len(result['lines'])} 行，含稅合計 {result['totals']['total']:.0f}",
     )
     return {"ok": True, **result}
 
 
-def _safe_log(db, rec: Dict[str, Any]) -> Optional[int]:
-    try:
-        return db.add_erp_purchase_order(rec)
-    except Exception:
-        return None  # 本機紀錄失敗不可蓋掉已完成的 ERP 結果
+def _finish_written(po_id: int, result: Dict[str, Any], source: str) -> None:
+    from .. import database as db
+
+    # 別的請求可能剛好先查清並存了分配；只由改狀態成功的一方存，存兩份會讓缺料採購多買
+    if db.finish_erp_attempt(TABLE, po_id, "ok"):
+        _save_allocations(po_id, result["bill_no"], result["target"], result["lines"], source)
 
 
-def _safe_save_allocations(db, po_id: Optional[int], result: Dict[str, Any], source: str) -> None:
+def _save_allocations(po_id: int, bill_no: str, target: str, lines: List[Dict[str, Any]], source: str = "manual_po") -> None:
     """成功寫入 ERP 後，把每行「為哪些訂單而買」存入本機（僅記錄）；失敗不影響 ERP 結果。"""
-    if not po_id:
-        return
+    from .. import database as db
+    from .erp_outcome import quietly
+
     rows = [
-        {**a, "row_no": line["row_no"], "part_number": line["part_number"], "source": source}
-        for line in result["lines"] for a in line.get("allocations") or []
+        {"source": source, **a, "row_no": line["row_no"], "part_number": line["part_number"]}
+        for line in lines for a in line.get("allocations") or []
     ]
-    try:
-        db.save_po_line_allocations(po_id, result["bill_no"], result["target"], rows)
-    except Exception:
-        pass
+    quietly(db.save_po_line_allocations, po_id, bill_no, target, rows)
 
 
 def list_history(limit: int = 50) -> List[Dict[str, Any]]:

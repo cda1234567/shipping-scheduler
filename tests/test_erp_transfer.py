@@ -180,7 +180,7 @@ class TransferTests(unittest.TestCase):
         conn = Mock()
         with patch.object(ep, '_connect_write', return_value=conn), patch.object(ep, '_check_db_name'), patch.object(et, 'plan', return_value=changed), patch.object(et, 'execute_bill') as write:
             with self.assertRaisesRegex(ep.PoValidationError, '資料已變動，請重新預覽'):
-                et._write('CHIComp13', {}, '2026/11-1', expected, True)
+                et._write('CHIComp13', {}, '2026/11-1', expected, lambda bill: None, check_full=True)
             write.assert_not_called()
             conn.commit.assert_not_called()
             conn.rollback.assert_called()
@@ -189,7 +189,7 @@ class TransferTests(unittest.TestCase):
         expected = sample_plan()
         conn = Mock()
         with patch.object(ep, '_connect_write', return_value=conn), patch.object(ep, '_check_db_name') as check, patch.object(et, 'plan', return_value=expected), patch.object(et, 'execute_bill', side_effect=[Exception('duplicate'), dict(move_no='RM-2')]), patch.object(et.er, 'is_duplicate_key_error', return_value=True):
-            self.assertEqual(et._write('CHIComp13', {}, '2026/11-1', expected), dict(move_no='RM-2'))
+            self.assertEqual(et._write('CHIComp13', {}, '2026/11-1', expected, lambda bill: None), dict(move_no='RM-2'))
             conn.rollback.assert_called_once()
             conn.commit.assert_called_once()
             self.assertEqual(check.call_count, 2)
@@ -438,12 +438,19 @@ class TransferSubmitTests(unittest.TestCase):
         plan = sample_plan()
         plan['batches'] = [dict(plan['batches'][0], key=k, code=k) for k in ('A', 'B', 'C')]
         token = et.digest(plan)
-        with patch.dict(et._PREVIEWS, {token: (time.monotonic(), plan)}, clear=True), patch.object(et, 'resolve_target', return_value=('CHIComp13', {})), patch.object(et.db, 'successful_erp_transfers', return_value=[]), patch.object(et, '_safe_log', return_value=1) as log, patch.object(et, '_write', side_effect=[dict(move_no='RM-1'), ep.PoValidationError('資料已變動，請重新預覽')]) as write:
+
+        def write_a_then_fail(target, creds, key, expected, before_commit, **kw):
+            if key != 'A':
+                raise ep.PoValidationError('資料已變動，請重新預覽')
+            before_commit(dict(move_no='RM-1'))
+            return dict(move_no='RM-1')
+        with patch.dict(et._PREVIEWS, {token: (time.monotonic(), plan)}, clear=True), patch.object(et, 'resolve_target', return_value=('CHIComp13', {})), patch.object(et.db, 'successful_erp_transfers', return_value=[]), patch.object(et.db, 'list_pending_erp_attempts', return_value=[]), patch.object(et.db, 'finish_erp_attempt') as finish, patch.object(et.db, 'add_erp_transfer', return_value=1) as log, patch.object(et, '_write', side_effect=write_a_then_fail) as write:
             result = et.create(dict(batches=['C', 'A', 'B'], client_token='token', preview_token=token))
             self.assertEqual([r['batch_key'] for r in result['results']], ['A', 'B'])
             self.assertEqual(result['stopped'], ['C'])
             self.assertEqual(write.call_count, 2)
-            self.assertEqual([c.args[0]['status'] for c in log.call_args_list], ['ok', 'error'])
+            self.assertEqual([c.args[0]['status'] for c in log.call_args_list], ['pending', 'error'])
+            finish.assert_called_once_with('erp_transfers', 1, 'ok')
             self.assertTrue(write.call_args_list[0].kwargs['check_full'])
             self.assertFalse(write.call_args_list[1].kwargs['check_full'])
 
@@ -474,7 +481,7 @@ class TransferSubmitTests(unittest.TestCase):
         token = et.digest(preview)
         conn = Mock()
         bills = [dict(move_no='RM-20261109001', sum_qty=100), dict(move_no='RM-20261109002', sum_qty=50)]
-        with patch.dict(et._PREVIEWS, {token: (time.monotonic(), preview)}, clear=True), patch.object(et, 'resolve_target', return_value=('CHIComp03', {})), patch.object(et.db, 'successful_erp_transfers', return_value=[]), patch.object(et, '_safe_log', side_effect=[1, 2]), patch.object(ep, '_connect_write', return_value=conn), patch.object(ep, '_check_db_name'), patch.object(et, 'plan', side_effect=[copy.deepcopy(preview), after]), patch.object(et, 'execute_bill', side_effect=bills) as write:
+        with patch.dict(et._PREVIEWS, {token: (time.monotonic(), preview)}, clear=True), patch.object(et, 'resolve_target', return_value=('CHIComp03', {})), patch.object(et.db, 'successful_erp_transfers', return_value=[]), patch.object(et.db, 'list_pending_erp_attempts', return_value=[]), patch.object(et.db, 'finish_erp_attempt'), patch.object(et.db, 'add_erp_transfer', side_effect=[1, 2]), patch.object(ep, '_connect_write', return_value=conn), patch.object(ep, '_check_db_name'), patch.object(et, 'plan', side_effect=[copy.deepcopy(preview), after]), patch.object(et, 'execute_bill', side_effect=bills) as write:
             result = et.create(dict(batches=['A', 'B'], client_token='token', preview_token=token))
         self.assertEqual([(r['batch_key'], r['ok'], r['move_no']) for r in result['results']],
                          [('A', True, 'RM-20261109001'), ('B', True, 'RM-20261109002')])
@@ -497,7 +504,7 @@ class TransferSubmitTests(unittest.TestCase):
                 conn = Mock()
                 with patch.object(ep, '_connect_write', return_value=conn), patch.object(ep, '_check_db_name'), patch.object(et, 'plan', return_value=current), patch.object(et, 'execute_bill') as write:
                     with self.assertRaisesRegex(ep.PoValidationError, '資料已變動，請重新預覽'):
-                        et._write('CHIComp03', {}, 'B', preview, check_full=False)
+                        et._write('CHIComp03', {}, 'B', preview, lambda bill: None, check_full=False)
                     write.assert_not_called()
                     conn.commit.assert_not_called()
 
@@ -505,10 +512,10 @@ class TransferSubmitTests(unittest.TestCase):
         import time
         expected = sample_plan()
         token = et.digest(expected)
-        with patch.dict(et._PREVIEWS, {token: (time.monotonic(), expected)}, clear=True), patch.object(et, 'resolve_target', return_value=('CHIComp13', {})), patch.object(et.db, 'successful_erp_transfers', return_value=[]), patch.object(et.po_duplicates, 'claim', return_value=False) as claim, patch.object(et, '_write') as write:
+        with patch.dict(et._PREVIEWS, {token: (time.monotonic(), expected)}, clear=True), patch.object(et, 'resolve_target', return_value=('CHIComp13', {})), patch.object(et.db, 'successful_erp_transfers', return_value=[]), patch.object(et.db, 'list_pending_erp_attempts', return_value=[]), patch.object(et.po_duplicates, 'claim', side_effect=lambda key: not key.startswith('transfer:')) as claim, patch.object(et, '_write') as write:
             with self.assertRaises(ep.DuplicateSubmitError):
                 et.create(dict(batches=['2026/11-1'], client_token='token', preview_token=token))
-            claim.assert_called_once_with('transfer:CHIComp13:2026/11-1')
+            claim.assert_called_with('transfer:CHIComp13:2026/11-1')
             write.assert_not_called()
 
     def test_preview_only_selects_target_and_rolls_back(self):

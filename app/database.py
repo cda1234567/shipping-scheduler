@@ -512,7 +512,8 @@ CREATE TABLE IF NOT EXISTS erp_purchase_orders (
     status        TEXT NOT NULL DEFAULT 'ok',
     error         TEXT NOT NULL DEFAULT '',
     edited_at     TEXT NOT NULL DEFAULT '',
-    edit_note     TEXT NOT NULL DEFAULT ''
+    edit_note     TEXT NOT NULL DEFAULT '',
+    client_token  TEXT NOT NULL DEFAULT ''
 );
 
 -- 一次收料（收料 / 驗收 / 進貨）本機紀錄（成功與失敗嘗試都記）
@@ -916,6 +917,8 @@ def init_db():
             conn.execute("ALTER TABLE erp_purchase_orders ADD COLUMN edited_at TEXT NOT NULL DEFAULT ''")
         if "edit_note" not in po_cols:
             conn.execute("ALTER TABLE erp_purchase_orders ADD COLUMN edit_note TEXT NOT NULL DEFAULT ''")
+        if "client_token" not in po_cols:
+            conn.execute("ALTER TABLE erp_purchase_orders ADD COLUMN client_token TEXT NOT NULL DEFAULT ''")
         rcpt_cols = {r[1] for r in conn.execute("PRAGMA table_info(erp_receipts)").fetchall()}
         if "currency" not in rcpt_cols:
             conn.execute("ALTER TABLE erp_receipts ADD COLUMN currency TEXT NOT NULL DEFAULT ''")
@@ -4352,15 +4355,15 @@ def add_erp_purchase_order(rec: dict) -> int:
         cur = conn.execute(
             """INSERT INTO erp_purchase_orders(
                    bill_no, target_db, supplier_id, supplier_name, remark, lines_json,
-                   sum_qty, sum_amount, sum_tax, total, actor, client_ip, created_at, status, error)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   sum_qty, sum_amount, sum_tax, total, actor, client_ip, created_at, status, error, client_token)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 rec.get("bill_no", ""), rec.get("target_db", ""), rec.get("supplier_id", ""),
                 rec.get("supplier_name", ""), rec.get("remark", ""), rec.get("lines_json", "[]"),
                 float(rec.get("sum_qty") or 0), float(rec.get("sum_amount") or 0),
                 float(rec.get("sum_tax") or 0), float(rec.get("total") or 0),
                 rec.get("actor", ""), rec.get("client_ip", ""), _now(),
-                rec.get("status", "ok"), rec.get("error", ""),
+                rec.get("status", "ok"), rec.get("error", ""), rec.get("client_token", ""),
             ),
         )
         return int(cur.lastrowid)
@@ -4515,6 +4518,52 @@ def find_erp_invoice_by_token(token: str) -> dict | None:
             "SELECT * FROM erp_invoices WHERE client_token=? AND status='ok' ORDER BY id DESC LIMIT 1", (token,)
         ).fetchone()
         return dict(row) if row else None
+
+
+def list_ok_erp_invoices_since(target_db: str, since_iso: str) -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM erp_invoices WHERE status='ok' AND target_db=? AND created_at>=? ORDER BY id",
+            (target_db, since_iso),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+# 有待確認（pending）狀態的正航單據紀錄，由 services/erp_outcome.py 使用；表名只能來自這裡
+_ERP_ATTEMPT_TABLES = ("erp_invoices", "erp_purchase_orders", "erp_transfers")
+
+
+def _attempt_table(table: str) -> str:
+    if table not in _ERP_ATTEMPT_TABLES:
+        raise ValueError(f"不支援的紀錄表：{table}")
+    return table
+
+
+def list_erp_attempts(table: str, token: str) -> list[dict]:
+    """同一次送出（client_token）的紀錄，不限狀態，新的在前。"""
+    if not token:
+        return []
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM {_attempt_table(table)} WHERE client_token=? ORDER BY id DESC", (token,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def list_pending_erp_attempts(table: str, target_db: str) -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM {_attempt_table(table)} WHERE status='pending' AND target_db=? ORDER BY id", (target_db,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def finish_erp_attempt(table: str, record_id: int, status: str, error: str = "") -> bool:
+    """待確認（pending）的紀錄改成 ok 或 error；已經有結果的不動並回 False（別的請求先查清了）。"""
+    with get_conn() as conn:
+        cur = conn.execute(f"UPDATE {_attempt_table(table)} SET status=?, error=? WHERE id=? AND status='pending'",
+                           (status, error, int(record_id)))
+        return cur.rowcount == 1
 
 
 def find_recent_erp_invoice(fingerprint: str, since_iso: str) -> dict | None:

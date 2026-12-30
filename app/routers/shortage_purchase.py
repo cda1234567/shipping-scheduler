@@ -7,7 +7,7 @@ from fastapi.concurrency import run_in_threadpool
 
 from .. import database as db
 from ..models import ShortagePoCategoryRequest, ShortagePoCreateRequest, ShortagePoRequest, ShortagePoTransferCutoffRequest
-from ..services import erp_purchase, postprocess, shortage_purchase, st_pending_transfer
+from ..services import erp_purchase, po_duplicates, postprocess, shortage_purchase, st_pending_transfer
 from ..services.erp_stock import ErpError
 from .erp_purchase import ACTOR, _http_error
 
@@ -104,6 +104,10 @@ async def shortage_create(req: ShortagePoCreateRequest, request: Request):
     if req.confirm is not True:
         raise HTTPException(400, "需確認後才會寫入正航（confirm=true）")
     ip = request.client.host if request.client else ""
+    token = req.client_token.strip()[:80]
+    key = shortage_purchase.token_key(token) if token else ""
+    if key and not po_duplicates.claim(key):
+        raise HTTPException(409, "這批採購單正在建立中，請勿重複送出")
     try:
         groups = await run_in_threadpool(
             shortage_purchase.prepare_groups, [g.dict() for g in req.groups], req.order_ids
@@ -114,11 +118,26 @@ async def shortage_create(req: ShortagePoCreateRequest, request: Request):
             missing = await run_in_threadpool(postprocess.missing_postprocess_for_groups, groups)
             if missing:  # 沒有寫入任何東西；前端確認後帶 confirm_missing_postprocess=true 重送
                 return {"results": [], "postprocess_warning": missing}
-        if req.allow_duplicate is not True:
-            dups = await run_in_threadpool(shortage_purchase.find_group_duplicates, groups)
+        lost = await run_in_threadpool(shortage_purchase.settle_lost)
+        if req.allow_duplicate is not True or lost:
+            dups = await run_in_threadpool(shortage_purchase.find_group_duplicates, groups, lost)
             if dups:  # 沒有寫入任何東西；前端確認後帶 allow_duplicate=true 重送
                 return {"results": [], "duplicate_warning": dups}
-        results = await run_in_threadpool(shortage_purchase.create_many, groups, ACTOR, ip)
+        results = await run_in_threadpool(shortage_purchase.create_many, groups, ACTOR, ip, token)
     except ErpError as exc:
         raise _http_error(exc) from None
+    finally:
+        if key:
+            po_duplicates.release(key)
     return {"results": results}
+
+
+@router.post("/check")
+async def shortage_check(req: ShortagePoCreateRequest):
+    """送出後斷線時查證這批採購單各有沒有寫進正航（不寫正航）；內容同 create。"""
+    try:
+        return await run_in_threadpool(
+            shortage_purchase.check_many, [g.dict() for g in req.groups], req.client_token.strip()[:80]
+        )
+    except ErpError as exc:
+        raise _http_error(exc) from None

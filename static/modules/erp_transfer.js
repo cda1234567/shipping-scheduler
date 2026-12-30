@@ -2,6 +2,7 @@
 import { apiJson, apiPost, esc, showToast } from "/static/modules/api.js";
 import { isEditAuthenticated, openEditAuthModal } from "/static/modules/edit_auth.js";
 import { INTRO, batchState, confirmText, renderDetails, renderHistory, renderPicker, resultHtml, submitLabel } from "/static/modules/transfer_view.js";
+import { CHECKING_TEXT, checkOutcome, isOutcomeUnknown } from "/static/modules/erp_outcome.js";
 
 const PREFIX = "/api/shortage-po/transfer";
 
@@ -110,20 +111,32 @@ async function submit() {
   const keys = checkedKeys();
   if (!_data || !keys.length || _posting) return;
   if (!globalThis.confirm(confirmText(_config.label, keys.map(codeOf)))) return;
+  const codes = new Map(keys.map(key => [key, codeOf(key)])); // 寫完會重新預覽，批次名稱先記下來
+  const body = { batches: keys, client_token: _clientToken, preview_token: _data.preview_token };
   _posting = true;
   updateSubmit();
   el("btn-transfer-refresh").disabled = true;
   document.querySelectorAll("#transfer-batches input").forEach(input => { input.disabled = true; });
+  await run(() => send(body), body, codes);
+}
+
+/** 執行送出或查證，顯示結果後重新預覽。 */
+async function run(action, body, codes) {
   const result = el("transfer-result");
   result.hidden = false;
   result.textContent = "正在寫入正航，請勿關閉或重新整理頁面…";
   try {
-    const response = await apiPost(`${PREFIX}/create`, { batches: keys, client_token: _clientToken, preview_token: _data.preview_token });
-    result.innerHTML = resultHtml(response, codeOf);
+    const response = await action();
+    result.innerHTML = resultHtml(response, key => codes.get(key) || key);
     const ok = response.results.filter(r => r.ok).length;
     if (ok) showToast(`已開 ${ok} 張調撥單`);
   } catch (error) {
-    result.textContent = `沒有寫入：${error.message}`;
+    if (isOutcomeUnknown(error)) {
+      result.innerHTML = `${esc(error.message)}<button type="button" class="btn btn-sm" id="btn-transfer-recheck">再查一次</button>`;
+      el("btn-transfer-recheck").onclick = () => { void recheckOutcome(body, codes); };
+    } else {
+      result.textContent = `沒有寫入：${error.message}`;
+    }
   } finally {
     _posting = false;
     el("btn-transfer-refresh").disabled = false;
@@ -131,6 +144,30 @@ async function submit() {
   // 寫完一定重新預覽：已開的批次會變成「已開 RM-…」，不能拿舊預覽再送。
   await refreshTransfer();
   await loadHistory();
+}
+
+/** 送出；斷線或 commit 結果不確定時，接著查證各批次有沒有寫進正航。 */
+async function send(body) {
+  try {
+    const response = await apiPost(`${PREFIX}/create`, body);
+    if (!response.results.some(r => r.pending)) return response;
+  } catch (error) {
+    if (!isOutcomeUnknown(error)) throw error;
+  }
+  return resolve(body);
+}
+
+function resolve(body) {
+  el("transfer-result").textContent = CHECKING_TEXT;
+  return checkOutcome(() => apiPost(`${PREFIX}/check`, body));
+}
+
+async function recheckOutcome(body, codes) {
+  if (_posting || _loading) return;
+  _posting = true;
+  updateSubmit();
+  el("btn-transfer-refresh").disabled = true;
+  await run(() => resolve(body), body, codes);
 }
 
 async function recheck(button) {

@@ -6,16 +6,18 @@ import json
 import os
 import socket
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Any
+from typing import Any, Callable
 
 from .. import database as db
-from . import erp_purchase as ep, erp_receive as er, st_pending_transfer as pending, po_duplicates, low_stock
+from . import erp_outcome, erp_purchase as ep, erp_receive as er, st_pending_transfer as pending, po_duplicates, low_stock
 from .erp_stock import ErpUnavailable
 from .local_time import local_now
 from .erp_transfer_schema import DEFAULTS
 
 SOURCE_WARE = '001'  # 一般料來源倉；客供料（-TAB）由 st_pending_transfer 標成 002
 TARGET_WARE = '015'  # 庚霖倉
+TABLE = 'erp_transfers'  # 本機紀錄表
+TOKEN_KEY = 'transfer-token:'
 
 
 def resolve_target() -> tuple[str, dict[str, Any]]:
@@ -180,6 +182,8 @@ def plan(cur: Any, target: str, lock: bool = False) -> dict[str, Any]:
 
 def preview() -> dict[str, Any]:
     target, creds = resolve_target()
+    if db.list_pending_erp_attempts(TABLE, target):
+        _settle_pending(target, creds)  # 先查清斷線的調撥單，已開過的批次才會標成已開
     conn = ep._connect_write(creds)
     try:
         ep._check_db_name(conn.cursor(), target)
@@ -347,13 +351,6 @@ def execute_bill(cur: Any, target: str, batch: dict, today: int, actor: str = 'w
 _PREVIEWS: dict[str, tuple[float, dict]] = {}
 
 
-def _safe_log(rec: dict) -> int | None:
-    try:
-        return db.add_erp_transfer(rec)
-    except Exception:
-        return None
-
-
 def _bill_lines(batch: dict) -> list[tuple]:
     """比對用：要撥哪些料、從哪倉、待撥／本次撥數量、成本。
 
@@ -364,7 +361,9 @@ def _bill_lines(batch: dict) -> list[tuple]:
             for r in batch['rows']]
 
 
-def _write(target: str, creds: dict, key: str, expected: dict, check_full: bool = False, actor: str = 'web', client_ip: str = '') -> dict[str, Any]:
+def _write(target: str, creds: dict, key: str, expected: dict, before_commit: Callable[[dict], None], *,
+           check_full: bool = False, actor: str = 'web', client_ip: str = '') -> dict[str, Any]:
+    """開一張調撥單（單一交易）。commit 前一刻呼叫 before_commit（丟例外就 rollback）。"""
     conn = ep._connect_write(creds)
     committed = False
     try:
@@ -388,6 +387,7 @@ def _write(target: str, creds: dict, key: str, expected: dict, check_full: bool 
                 if not er.is_duplicate_key_error(exc) or attempt == 2:
                     raise
                 conn.rollback()
+        before_commit(result)
         try:
             conn.commit()
             committed = True
@@ -403,17 +403,28 @@ def _write(target: str, creds: dict, key: str, expected: dict, check_full: bool 
 
 
 def create(req: dict, actor: str = 'web', client_ip: str = '') -> dict[str, Any]:
-    import time
+    """每個批次開一張調撥單。commit 前先存一筆待確認（pending）紀錄，斷線或重啟後才能照單號查出有沒有寫進正航。"""
     target, creds = resolve_target()
     token = req['client_token'].strip()
     keys = list(dict.fromkeys(req['batches']))
     if not token or not keys or len(token) > 150:
         raise ep.PoValidationError('請選擇批次並提供有效的送出識別碼')
+    if not po_duplicates.claim(TOKEN_KEY + token):
+        raise ep.DuplicateSubmitError('這次調撥正在寫入，請勿重複送出')
+    try:
+        return _create(target, creds, token, keys, req['preview_token'], actor, client_ip)
+    finally:
+        po_duplicates.release(TOKEN_KEY + token)
+
+
+def _create(target: str, creds: dict, token: str, keys: list[str], preview_token: str, actor: str, client_ip: str) -> dict[str, Any]:
+    import time
+    _settle_pending(target, creds)
     # 重送應回 409 與單號，即使預覽已過期。
     for rec in db.successful_erp_transfers(target):
         if rec['batch_key'] in keys and (rec['client_token'] == token or rec['status'] == 'ok'):
             raise ep.DuplicateSubmitError(f"此批次已調撥：{rec['move_no']}")
-    saved = _PREVIEWS.get(req['preview_token'])
+    saved = _PREVIEWS.get(preview_token)
     if not saved or time.monotonic()-saved[0] > 900 or saved[1]['target'] != target:
         raise ep.PoValidationError('預覽已失效，請重新預覽')
     expected = saved[1]
@@ -429,23 +440,78 @@ def create(req: dict, actor: str = 'web', client_ip: str = '') -> dict[str, Any]
             batch = next(b for b in expected['batches'] if b['key'] == key)
             base = dict(batch_key=key, batch_code=batch['code'], target_db=target, client_token=token,
                         actor=actor, client_ip=client_ip)
+            record_ids: list[int] = []
+
+            def log_pending(bill: dict, base: dict = base, record_ids: list[int] = record_ids) -> None:
+                record_ids.append(db.add_erp_transfer({**base, **bill, 'status': 'pending'}))
+
             try:
-                result = _write(target, creds, key, expected, check_full=i == 0, actor=actor, client_ip=client_ip)
-                record_id = _safe_log({**base, **result, 'status': 'ok'})
-                results.append(dict(batch_key=key, ok=True, id=record_id, **result))
-                if record_id is None:
-                    results[-1]['warning'] = '正航已寫入，但本站紀錄失敗；請先核對正航，勿重送。後續批次已停止。'
-                    break
+                result = _write(target, creds, key, expected, log_pending, check_full=i == 0, actor=actor, client_ip=client_ip)
+                # 正航已寫入：本機紀錄失敗不可變成失敗（留著 pending，之後查證會補成 ok）
+                erp_outcome.quietly(db.finish_erp_attempt, TABLE, record_ids[0], 'ok')
+                results.append(dict(batch_key=key, ok=True, id=record_ids[0], **result))
             except ep.DuplicateSubmitError:
                 raise
             except Exception as exc:
                 message = ep._safe_message(exc, creds)
-                _safe_log({**base, 'status': 'error', 'error': message})
-                results.append(dict(batch_key=key, ok=False, error=message))
+                if not record_ids:  # 還沒走到 commit，確定沒寫入；有待確認紀錄 = commit 結果不確定，留給查證
+                    erp_outcome.quietly(db.add_erp_transfer, {**base, 'status': 'error', 'error': message})
+                results.append(dict(batch_key=key, ok=False, error=message, pending=bool(record_ids)))
                 break
             finally:
                 po_duplicates.release(claim)
     return dict(results=results, stopped=[k for k in ordered if k not in {r['batch_key'] for r in results}])
+
+
+def check(req: dict) -> dict[str, Any]:
+    """送出後斷線（網站重啟、逾時）時查證各批次結果；不寫正航。results 格式同 create。
+    全部寫入回 written；有任何一批沒寫入回 not_written；還在寫回 running。正航查不到就丟例外，不可當成沒寫入。"""
+    token = req['client_token'].strip()
+    keys = list(dict.fromkeys(req['batches']))
+    if not token or not keys:
+        raise ep.PoValidationError('缺少送出識別碼，無法查證')
+    if po_duplicates.is_inflight(TOKEN_KEY + token):
+        return dict(status='running')
+    rows = {r['batch_key']: r for r in reversed(db.list_erp_attempts(TABLE, token))}
+    if po_duplicates.is_inflight(TOKEN_KEY + token):
+        return dict(status='running')
+    results = []
+    for key in keys:
+        row = rows.get(key)
+        if row and row['status'] == 'pending':
+            target, creds = resolve_target()
+            if target != row['target_db']:
+                raise ep.PoValidationError('請切回此紀錄的調撥目標公司後重新檢查')
+            row = _settle(creds, row)
+        if row and row['status'] == 'ok':
+            results.append(dict(batch_key=key, ok=True, id=row['id'], move_no=row['move_no']))
+        else:  # 沒有紀錄 = 沒走到 commit
+            results.append(dict(batch_key=key, ok=False, error=row['error'] if row else erp_outcome.NOT_WRITTEN))
+    return dict(status='written' if all(r['ok'] for r in results) else 'not_written', results=results, stopped=[])
+
+
+def _settle_pending(target: str, creds: dict) -> None:
+    """寫入前先查清之前斷線的調撥單；查不到正航就丟例外，不往下寫。"""
+    with ep._write_lock:  # 等別人正在寫的那張 commit 完，不會把寫到一半的當成沒寫入
+        for row in db.list_pending_erp_attempts(TABLE, target):
+            _settle(creds, row)
+
+
+def _settle(creds: dict, row: dict) -> dict:
+    """照待確認紀錄的單號到正航核對料號，把紀錄改成 ok 或 error。"""
+    conn = ep._connect_write(creds)
+    try:
+        cur = conn.cursor()
+        ep._check_db_name(cur, row['target_db'])
+        cur.execute('SELECT ProdID FROM comProdRec WHERE Flag=400 AND BillNO=%s', (row['move_no'],))
+        got = {str(r[0] or '').strip().upper() for r in cur.fetchall()}
+    except Exception as exc:
+        raise ErpUnavailable(f'ERP 查詢失敗：{ep._safe_message(exc, creds)}') from None
+    finally:
+        ep._close_quietly(conn, rollback=True)
+    # 沒寫入時單號可能已被別張調撥單用掉，所以要比料號；只要有一項相同就算，寫入後可能在正航改過或刪過幾項
+    expected = {line['part'].strip().upper() for line in json.loads(row['lines_json'])}
+    return erp_outcome.finish(TABLE, row, bool(expected & got))
 
 
 def recheck(record_id: int) -> dict[str, Any]:

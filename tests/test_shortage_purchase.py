@@ -896,7 +896,7 @@ class RouterTests(Base):
             m.assert_not_called()
 
     def test_create_and_preview_delegate(self):
-        with patch.object(sp, "create_many", lambda g, a, ip: [{"supplier_id": g[0]["supplier_id"], "ok": True, "bill_no": "X"}]):
+        with patch.object(sp, "create_many", lambda g, a, ip, token: [{"supplier_id": g[0]["supplier_id"], "ok": True, "bill_no": "X"}]):
             r = self.client.post("/api/shortage-po/create", json={"groups": [self.GROUP], "confirm": True})
         self.assertEqual((r.status_code, r.json()["results"][0]["bill_no"]), (200, "X"))
         with patch.object(ep, "preview_many", lambda reqs, kind="": [{"ok": True, "n": len(reqs)}]):
@@ -907,8 +907,8 @@ class RouterTests(Base):
         dup = [{"line_no": 1, "part_number": "A", "supplier_id": "S1", "qty": 1,
                 "matches": [{"bill_no": "PO-1", "date": "2026-10-30", "qty": 1, "supplier_id": "S1"}]}]
         calls = []
-        with patch.object(sp, "find_group_duplicates", lambda groups: dup), \
-                patch.object(sp, "create_many", lambda g, a, ip: calls.append(g) or []):
+        with patch.object(sp, "find_group_duplicates", lambda groups, lost: dup), \
+                patch.object(sp, "create_many", lambda g, a, ip, token: calls.append(g) or []):
             r = self.client.post("/api/shortage-po/create", json={"groups": [self.GROUP], "confirm": True})
             self.assertEqual((r.status_code, r.json()), (200, {"results": [], "duplicate_warning": dup}))
             self.assertEqual(calls, [])  # 沒有寫入

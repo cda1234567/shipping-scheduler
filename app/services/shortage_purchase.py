@@ -26,13 +26,15 @@
 from __future__ import annotations
 
 import calendar
+import json
 import logging
 import re
+from collections import Counter
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from .. import database as db
-from . import erp_purchase, erp_stock, low_stock, moq as moq_service, part_conversion, po_duplicates, postprocess, st_pending_transfer, tw_holidays
+from . import erp_outcome, erp_purchase, erp_stock, low_stock, moq as moq_service, part_conversion, po_duplicates, postprocess, st_pending_transfer, tw_holidays
 from .shortage_rules import summarize_requested_supply
 from .local_time import local_now
 
@@ -1124,7 +1126,14 @@ def build_shortage_list(order_ids: List[int]) -> Dict[str, Any]:
 
 # ── 重複開單保護 ─────────────────────────────────────────────────────────────
 
-def find_group_duplicates(groups: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def settle_lost() -> List[Dict[str, Any]]:
+    """先查清之前斷線的採購單，回傳其中查出已寫入的紀錄（使用者還沒看過，要重新確認重複開單）。"""
+    return erp_purchase.settle_pending(erp_purchase.get_target(SHORTAGE_KIND))
+
+
+def find_group_duplicates(
+    groups: List[Dict[str, Any]], lost: Iterable[Dict[str, Any]] = ()
+) -> List[Dict[str, Any]]:
     """各供應商組中，本站（同一寫入公司）已開過採購單的明細；不寫入任何東西。
     格式錯誤的組略過（寫入時 create_po 會各自回報錯誤）。"""
     target = erp_purchase.get_target(SHORTAGE_KIND)
@@ -1134,7 +1143,7 @@ def find_group_duplicates(groups: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             req = erp_purchase.normalize_request(group)
         except erp_purchase.PoValidationError:
             continue
-        found.extend(po_duplicates.find_duplicates(req, target))
+        found.extend(po_duplicates.find_duplicates(req, target, lost=lost))
     return found
 
 
@@ -1159,17 +1168,69 @@ def _already_ordered(parts_out: List[Dict[str, Any]]) -> None:
 
 # ── 建立多張採購單 ───────────────────────────────────────────────────────────
 
-def create_many(groups: List[Dict[str, Any]], actor: str = "web", client_ip: str = "") -> List[Dict[str, Any]]:
+def token_key(token: str) -> str:
+    return "shortage-po-token:" + token
+
+
+def _group_token(token: str, index: int) -> str:
+    """同一次送出的每張採購單各有自己的識別碼。"""
+    return f"{token}#{index}" if token else ""
+
+
+def check_many(groups: List[Dict[str, Any]], token: str) -> Dict[str, Any]:
+    """送出後斷線時查證整批結果；groups 是送出時的內容。results 格式同 create_many。
+    全部寫入回 written；有任何一張沒寫入回 not_written；還在寫回 running。正航查不到就丟 ErpError。"""
+    if not token:
+        raise erp_purchase.PoValidationError("缺少送出識別碼，無法查證")
+    if po_duplicates.is_inflight(token_key(token)):
+        return {"status": "running"}
+    results: List[Dict[str, Any]] = []
+    for index in range(MAX_GROUPS):
+        rows = db.list_erp_attempts(erp_purchase.TABLE, _group_token(token, index))
+        if po_duplicates.is_inflight(token_key(token)):
+            return {"status": "running"}
+        if not rows:
+            continue
+        row = erp_purchase.settle(rows[0]) if rows[0]["status"] == "pending" else rows[0]
+        if row["status"] == "ok":
+            results.append({**erp_purchase.written_summary(row), "supplier_id": row["supplier_id"], "ok": True})
+        else:
+            results.append(_failed(row["supplier_id"], row["error"], json.loads(row["lines_json"])))
+    seen = Counter(  # 同供應商同料號可能依幣別分在兩張，所以要數筆數
+        (r["supplier_id"].upper(), p) for r in results
+        for p in (r["part_numbers"] if not r["ok"] else [l["part_number"].upper() for l in r["lines"]]))
+    for group in groups:  # 還沒輪到就中斷的，沒有本機紀錄
+        supplier_id = str(group.get("supplier_id") or "").strip()
+        rest = []
+        for line in group.get("lines") or []:
+            key = (supplier_id.upper(), str(line.get("part_number") or "").strip().upper())
+            if seen[key]:
+                seen[key] -= 1
+            else:
+                rest.append(line)
+        if rest:
+            results.append(_failed(supplier_id, erp_outcome.NOT_WRITTEN, rest))
+    return {"status": "written" if all(r["ok"] for r in results) else "not_written", "results": results}
+
+
+def _failed(supplier_id: str, error: str, lines: List[Dict[str, Any]], currency: Optional[str] = None) -> Dict[str, Any]:
+    return {"supplier_id": supplier_id, "ok": False, "error": error, "currency": currency,
+            "part_numbers": [str(l.get("part_number") or "").strip().upper() for l in lines]}
+
+
+def create_many(
+    groups: List[Dict[str, Any]], actor: str = "web", client_ip: str = "", token: str = ""
+) -> List[Dict[str, Any]]:
     """每個供應商一張，逐張呼叫 create_po（各自獨立 transaction）；單張失敗不中斷其他張。"""
     if len(groups) > MAX_GROUPS:
         raise erp_purchase.PoValidationError(f"一次最多建立 {MAX_GROUPS} 張採購單")
     results: List[Dict[str, Any]] = []
-    for group in groups:
+    for index, group in enumerate(groups):
         supplier_id = str(group.get("supplier_id") or "").strip()
         try:
             # 重複開單的確認已在 router 一次做完（整批要嘛全寫、要嘛都不寫），這裡不再逐張警告；防連點仍然有效
             r = erp_purchase.create_po(
-                {**group, "confirm": True, "allow_duplicate": True}, actor=actor, client_ip=client_ip,
+                {**group, "confirm": True, "allow_duplicate": True, "client_token": _group_token(token, index)}, actor=actor, client_ip=client_ip,
                 kind=SHORTAGE_KIND,
             )
             results.append({
@@ -1178,11 +1239,9 @@ def create_many(groups: List[Dict[str, Any]], actor: str = "web", client_ip: str
                 "currency": r.get("currency"), "tax_mode": r.get("tax_mode"), "tax_label": r.get("tax_label"),
             })
         except Exception as exc:
-            results.append({
-                "supplier_id": supplier_id, "ok": False, "error": erp_purchase._safe_message(exc),
-                "currency": group.get("currency"),
-                "part_numbers": [str(l.get("part_number") or "").strip().upper() for l in group.get("lines") or []],
-            })
+            error = erp_purchase._safe_message(exc)
+            results.append({**_failed(supplier_id, error, group.get("lines") or [], group.get("currency")),
+                            "pending": erp_outcome.UNCERTAIN in error})  # commit 回應遺失：前端要接著查證
     ok_count = sum(1 for r in results if r["ok"])
     try:
         db.log_activity(

@@ -5407,6 +5407,7 @@ body.desktop-dark .frequent-zero-usage li span {
 .shortage-po-card.is-error { border-color: #dc2626; background: #fef2f2; color: #b91c1c; }
 .shortage-po-result { padding: 10px 14px; border-radius: 8px; font-size: 14px; display: flex; flex-direction: column; gap: 4px; }
 .shortage-po-result.is-ok { background: #dcfce7; color: #166534; }
+.shortage-po-result.is-pending { background: #fef3c7; color: #92400e; }
 .shortage-po-result.is-error { background: #fee2e2; color: #b91c1c; }
 .shortage-po-result .is-error { color: #b91c1c; }
 
