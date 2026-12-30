@@ -5,8 +5,13 @@ import json
 import re
 from pathlib import Path
 
-import openpyxl
 from fastapi import HTTPException
+from openpyxl.comments.comment_sheet import CommentSheet
+from openpyxl.packaging.relationship import get_dependents, get_rels_path
+from openpyxl.reader.excel import ExcelReader
+from openpyxl.utils.cell import coordinate_from_string, column_index_from_string
+from openpyxl.xml.constants import COMMENTS_NS
+from openpyxl.xml.functions import fromstring
 
 from .. import database as db
 
@@ -22,38 +27,58 @@ COUNT_COMMENT_PREFIX = "inventory-count-boundary:"
 
 @lru_cache(maxsize=8)
 def _read_count_boundaries(path: str, modified_ns: int, size: int) -> tuple:
-    workbook = openpyxl.load_workbook(path, read_only=False)
+    """讀第一張工作表第 1 列的盤點註解；只讀註解那一小份，不載入整本主檔（要好幾秒）。"""
+    reader = ExcelReader(path)
     try:
-        boundaries = []
-        for cell in workbook.worksheets[0][1]:
-            comment = cell.comment
-            if comment and comment.text.startswith(COUNT_COMMENT_PREFIX):
-                boundaries.append(json.loads(comment.text[len(COUNT_COMMENT_PREFIX):]))
-        return tuple(boundaries)
+        reader.read_manifest()
+        reader.read_workbook()
+        sheet_path = next(
+            rel.target for _, rel in reader.parser.find_sheets()
+            if rel.target in reader.valid_files and "chartsheet" not in rel.Type
+        )
+        rels_path = get_rels_path(sheet_path)
+        if rels_path not in reader.valid_files:
+            return ()
+        found = {}
+        for rel in get_dependents(reader.archive, rels_path).find(COMMENTS_NS):
+            for ref, comment in CommentSheet.from_tree(fromstring(reader.archive.read(rel.target))).comments:
+                column, row = coordinate_from_string(ref)
+                if row == 1:
+                    found[column_index_from_string(column)] = comment.text
+        return tuple(
+            json.loads(text[len(COUNT_COMMENT_PREFIX):])
+            for _, text in sorted(found.items()) if text and text.startswith(COUNT_COMMENT_PREFIX)
+        )
     finally:
-        workbook.close()
+        reader.archive.close()
+
+
+def _current_count_boundaries() -> tuple:
+    path = db.get_setting('main_file_path')
+    if not path or not Path(path).is_file():
+        return ()
+    stat = Path(path).stat()
+    return _read_count_boundaries(path, stat.st_mtime_ns, stat.st_size)
 
 
 def get_count_absorbed_record_ids() -> set[int]:
-    path = db.get_setting('main_file_path')
-    if not path or not Path(path).is_file():
-        return set()
-    stat = Path(path).stat()
     return {int(record_id)
-            for boundary in _read_count_boundaries(path, stat.st_mtime_ns, stat.st_size)
+            for boundary in _current_count_boundaries()
             for record_id in boundary.get('absorbed_record_ids', [])}
 
 
 def is_count_protected_record(record: dict) -> bool:
-    path = db.get_setting('main_file_path')
-    if not path or not Path(path).is_file():
-        return False
-    stat = Path(path).stat()
+    return has_count_protected_record([record])
+
+
+def has_count_protected_record(records: list[dict]) -> bool:
+    """任一筆受盤點保護就回 True；主檔的盤點範圍整批只查一次。"""
+    boundaries = _current_count_boundaries() if records else ()
     return any(
         str(record.get('part_number') or '').strip().upper() in boundary['parts']
         and str(record.get('created_at') or '') > boundary['cutoff_at']
         and 0 < int(record.get('id') or 0) <= boundary['max_record_id']
-        for boundary in _read_count_boundaries(path, stat.st_mtime_ns, stat.st_size)
+        for record in records for boundary in boundaries
     )
 
 
@@ -137,7 +162,7 @@ def check_defective_batch_delete(batch: dict | None, *, main_path: str | None = 
     if not batch:
         return outcome
 
-    if any(is_count_protected_record(row) for row in (batch.get("items") or [])):
+    if has_count_protected_record(batch.get("items") or []):
         raise HTTPException(400, COUNT_HISTORY_MESSAGE)
 
     if any(int(row.get("absorbed_by_alignment_id") or 0) > 0 for row in (batch.get("items") or [])):
@@ -246,5 +271,5 @@ def ensure_defective_replay_allowed(cutoff: str) -> None:
     active_records = db.get_defective_records_after(normalized_cutoff)
     if not active_records and db.get_defective_records_after(normalized_cutoff, include_count_absorbed=True):
         raise HTTPException(400, ABSORBED_HISTORY_MESSAGE)
-    if any(is_count_protected_record(row) for row in active_records):
+    if has_count_protected_record(active_records):
         raise HTTPException(400, COUNT_HISTORY_MESSAGE)

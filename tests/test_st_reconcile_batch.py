@@ -17,6 +17,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, UploadFile
 from fastapi.testclient import TestClient
 from openpyxl import Workbook, load_workbook
+from openpyxl.comments import Comment
 
 from app import database as db
 from app.models import InventoryCountCancelRequest, InventoryCountStartRequest
@@ -311,7 +312,7 @@ class BatchReconcileTests(unittest.TestCase):
         original = self.main.read_bytes()
         records_before = db.get_defective_records()
         self.commit()
-        listed = asyncio.run(defectives.list_batches())
+        listed = defectives.list_batches()
         self.assertEqual([r['part_number'] for b in listed['batches'] for r in b['items']], ['OTHER'])
         self.assertEqual([r['part_number'] for b in listed['archived_batches'] for r in b['items']], ['EC-20128A-TAB'])
         self.assertFalse(listed['batches'][0]['can_delete'])
@@ -319,7 +320,7 @@ class BatchReconcileTests(unittest.TestCase):
             defectives.delete_batch(batch_id)
         self.assertEqual(db.get_defective_records(), records_before)
         self.main.write_bytes(original)
-        listed = asyncio.run(defectives.list_batches())
+        listed = defectives.list_batches()
         self.assertEqual(sum(len(b['items']) for b in listed['batches']), 2)
         self.assertEqual(listed['archived_batches'], [])
 
@@ -440,6 +441,30 @@ class BatchReconcileTests(unittest.TestCase):
         self.assertTrue(responsive, '盤點復原等寫主檔時，其他頁面要能用')
         self.assertEqual(responses[0].status_code, 200)
         self.assertEqual(self.file_hash(self.main), before)
+
+    def test_defective_list_looks_up_main_file_once_per_batch(self):
+        from app.routers import defectives
+        batch = db.create_defective_batch('many.xlsx')
+        self.conn.executemany(
+            "INSERT INTO defective_records(batch_id,part_number,defective_qty,status,created_at) VALUES(?,?,1,'confirmed','2026-09-20')",
+            [(batch, f'P-{n}') for n in range(200)])
+        with patch.object(db, 'get_setting', wraps=db.get_setting) as lookups:
+            listed = defectives.list_batches()
+        self.assertEqual(len(listed['batches'][0]['items']), 200)
+        self.assertLess(lookups.call_count, 10)
+
+    def test_count_boundaries_match_full_workbook_comments(self):
+        from app.services import inventory_restore_guard as guard
+        prefix = guard.COUNT_COMMENT_PREFIX
+        wb = load_workbook(self.main)
+        ws = wb.active
+        for cell, text in (('L1', prefix + '{"n": "後\\n面"}'), ('I1', prefix + '{"n": "前面"}'),
+                           ('B1', '一般註解'), ('C2', prefix + '{"n": "不在第 1 列"}')):
+            ws[cell].comment = Comment(text, 'test')
+        wb.create_sheet('其他')['A1'].comment = Comment(prefix + '{"n": "別的工作表"}', 'test')
+        wb.save(self.main)
+        wb.close()
+        self.assertEqual(guard._read_count_boundaries(str(self.main), 1, 1), ({'n': '前面'}, {'n': '後\n面'}))
 
     def test_count_cancel_waits_for_main_write(self):
         self.disk_db()

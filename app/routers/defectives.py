@@ -27,7 +27,7 @@ from ..services.defective_deduction import (
 )
 from ..services.inventory_restore_guard import (
     ensure_defective_batch_delete_allowed, ensure_defective_replay_allowed,
-    is_count_protected_record, COUNT_HISTORY_MESSAGE, get_count_absorbed_record_ids,
+    has_count_protected_record, is_count_protected_record, COUNT_HISTORY_MESSAGE, get_count_absorbed_record_ids,
 )
 from ..services.merge_to_main import backup_main_file
 from ..services.inventory_count_lock import main_file_write_unless_counting
@@ -90,7 +90,7 @@ def _decorate_batch(batch: dict) -> dict:
     data = dict(batch)
     batch_type = _detect_batch_type(data)
     absorbed = any(int(item.get("absorbed_by_alignment_id") or 0) > 0 for item in (data.get("items") or []))
-    count_protected = any(is_count_protected_record(item) for item in (data.get("items") or []))
+    count_protected = has_count_protected_record(data.get("items") or [])
     old_period = int(data.get("main_period_id") or 0) != db.get_current_main_period_id()
     data["batch_type"] = batch_type
     data["can_add_file"] = (
@@ -272,7 +272,7 @@ def _finalize_defective_import(
 
 
 @router.get("/batches")
-async def list_batches():
+def list_batches():
     """取得所有匯入批次（含明細）。"""
     absorbed_ids = get_count_absorbed_record_ids()
     batches, archived_batches = [], []
