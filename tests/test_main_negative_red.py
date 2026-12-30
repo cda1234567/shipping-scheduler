@@ -275,7 +275,8 @@ class MainNegativeRedTests(unittest.TestCase):
         self.assertIn("if (cell?.negative && !isNonNegativeNumber(rawValue)) cellValue.fc = NEGATIVE_FONT_COLOR;", source)
         self.assertNotIn("if (cell?.negative) cellValue.fc = NEGATIVE_FONT_COLOR;", source)
         # 使用者改格子：hook 內立刻依新值設 fc（setCellFormat 不觸發 hook）
-        hook = source[source.index("cellUpdated: function"):source.index("workbookCreateAfter: function")]
+        self.assertIn("saveCell(r, c, oldValue, newValue);", source[source.index("cellUpdated: function"):])
+        hook = source[source.index("function saveCell("):source.index("function pushUndo(")]
         self.assertIn("syncEditedCellFontColor(r, c, newValue);", hook)
         self.assertLess(hook.index("syncEditedCellFontColor(r, c, newValue);"), hook.index('apiPatch("/api/main-file/cell"'))
         self.assertIn('ls.setCellFormat(r, c, "fc", wanted);', source)
@@ -287,9 +288,119 @@ class MainNegativeRedTests(unittest.TestCase):
         clear = source[source.index("function bindClearCell()"):source.index("function bindFrozenBoundaryKeyboardScroll()")]
         # Luckysheet 自己的清除不觸發 cellUpdated；要換掉它並用 setCellValue 才會存檔
         self.assertIn('"#luckysheet-delete-text").off("click").on("click"', clear)
-        self.assertIn('setCellValue(row[0], column[0], { v: "", m: "", ct:', clear)
+        self.assertIn("clearCell(row[0], column[0]);", clear)
+        self.assertIn('setCellValue(r, c, { v: "", m: "", ct:', source)
         created = source[source.index("workbookCreateAfter: function"):]
         self.assertIn("bindClearCell();", created[:600])
+
+    def test_frontend_paste_and_undo_replace_luckysheet_screen_only_versions(self):
+        source = (Path(__file__).resolve().parents[1] / "static" / "modules" / "main_preview_v2.js").read_text(encoding="utf-8")
+        paste = source[source.index("rangePasteBefore: function"):source.index("workbookCreateAfter: function")]
+        self.assertIn("pasteSingleCell(ranges, text);", paste)
+        self.assertIn("return false;", paste)
+        self.assertIn('"#luckysheet-icon-undo").off("click").on("click", undoLastEdit)', source)
+        self.assertIn("{ undo: undoEntry.undo }", source)
+
+    def _edit(self, **body):
+        with patch("app.routers.main_file.db.get_setting", side_effect=self._fake_setting), \
+             patch("app.routers.main_file.backup_main_file"):
+            return self.client.patch("/api/main-file/cell", json=body)
+
+    def _cell(self, row, col):
+        wb = openpyxl.load_workbook(self.main_path)
+        try:
+            return wb.worksheets[0].cell(row=row, column=col).value
+        finally:
+            wb.close()
+
+    def test_undo_restores_exact_original_values(self):
+        originals = ["007", 1 / 3, 1.2345678901234567, 0.1 + 0.2, "=1+2", datetime(2026, 12, 30, 8, 5), None, 0, True, " 1-2 "]
+        wb = openpyxl.load_workbook(self.main_path)
+        for index, value in enumerate(originals):
+            wb.worksheets[0].cell(row=20 + index, column=2).value = value
+        wb.save(self.main_path)
+        wb.close()
+        for index, value in enumerate(originals):
+            row = 20 + index
+            value = self._cell(row, 2) if isinstance(value, float) else value  # openpyxl 存檔只留 16 位
+            edited = self._edit(row=row, col=2, value="55")
+            self.assertEqual(edited.status_code, 200, edited.text)
+            self.assertNotEqual(self._cell(row, 2), value)
+            undone = self._edit(row=row, col=2, undo=edited.json()["undo"])
+            self.assertEqual(undone.status_code, 200, undone.text)
+            restored = self._cell(row, 2)
+            self.assertEqual((type(restored), restored), (type(value), value))
+
+    def test_undo_works_after_writing_a_long_decimal(self):
+        edited = self._edit(row=3, col=2, value="1.2345678901234567").json()
+        self.assertEqual(self._edit(row=3, col=2, undo=edited["undo"]).status_code, 200)
+
+    def test_undo_refused_when_cell_changed_again(self):
+        edited = self._edit(row=3, col=2, value="A").json()
+        self._edit(row=3, col=2, value="B")
+        response = self._edit(row=3, col=2, undo=edited["undo"])
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(self._cell(3, 2), "B")
+
+    def test_unreadable_balance_reports_reason_and_saves_nothing(self):
+        before = self.main_path.read_bytes()
+        with patch("app.routers.main_file.recalc_batch_balances_for_cell", side_effect=ValueError("結存無法讀取")):
+            response = self._edit(row=3, col=2, value="1")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("結存無法讀取", response.json()["detail"])
+        self.assertEqual(self.main_path.read_bytes(), before)
+
+    def test_undo_rejects_broken_token(self):
+        before = self.main_path.read_bytes()
+        rest = '"row": 3, "sheet": "2026", "state": "", "stock": null}'
+        for token in ("x", "{}", "[]", '{"cells": [[2, "bad", 1]], ' + rest, '{"cells": [[2, "date", 5]], ' + rest, '{"cells": [[0, "raw", 5]], ' + rest):
+            self.assertEqual(self._edit(row=3, col=2, undo=token).status_code, 400, token)
+        self.assertEqual(self.main_path.read_bytes(), before)
+
+    def test_undo_restores_balance_and_supplement_record(self):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["料號", "", "", "", "", "", "", "盤點", "1-1", "PO", "MODEL"])
+        ws["L1"], ws["M1"], ws["N1"] = "1-2", "PO", "MODEL"
+        ws["O1"], ws["P1"], ws["Q1"] = "1-3", "PO", "MODEL"
+        # 結餘跟重算差 1，且第二批整組空白：復原要回到這個樣子，不是重算後的樣子
+        ws.append(["PART-1", "", "", "", "", "", "", 100, "=10+5", 30, 86, None, None, None, None, 6, 80])
+        wb.save(self.main_path)
+        wb.close()
+        saved = []
+        stock = [81.0]
+
+        def row_values():
+            return [self._cell(2, col) for col in range(1, 18)]
+        original = row_values()
+        with patch("app.routers.main_file.db.get_order_by_code", return_value={"id": 7}), \
+             patch("app.routers.main_file.db.get_order_supplements", return_value={}), \
+             patch("app.routers.main_file.db.get_snapshot", side_effect=lambda: {"PART-1": {"stock_qty": stock[-1]}}), \
+             patch("app.routers.main_file.db.update_snapshot_stock", side_effect=lambda rows: stock.append(rows["PART-1"]) or 1), \
+             patch("app.routers.main_file.db.get_active_merge_drafts", return_value=[]), \
+             patch("app.routers.main_file.db.replace_order_supplements", side_effect=lambda ids, data: saved.append(data)):
+            edited = self._edit(row=2, col=9, value="40")
+            self.assertEqual(edited.status_code, 200, edited.text)
+            self.assertEqual((self._cell(2, 11), self._cell(2, 17)), (110, 104))
+            undone = self._edit(row=2, col=9, undo=edited.json()["undo"])
+            self.assertEqual(undone.status_code, 200, undone.text)
+            self.assertEqual(row_values(), original)
+            self.assertEqual({c["col"]: c["value"] for c in undone.json()["affected_cells"]}, {11: 86, 17: 80})
+            self.assertEqual(stock, [81.0, 104.0, 81.0])
+            # 改完空白批次再復原，不能留下多出來的結餘
+            edited = self._edit(row=2, col=12, value="3")
+            self.assertEqual(self._cell(2, 14), 89)
+            self.assertEqual(self._edit(row=2, col=12, undo=edited.json()["undo"]).status_code, 200)
+            self.assertEqual(row_values(), original)
+            # 改完後又有新批次寫進主檔：不能只退回一半
+            edited = self._edit(row=2, col=9, value="40")
+            wb = openpyxl.load_workbook(self.main_path)
+            wb.active["R1"] = "1-4"
+            wb.save(self.main_path)
+            wb.close()
+            self.assertEqual(self._edit(row=2, col=9, undo=edited.json()["undo"]).status_code, 409)
+        saved = saved[:2]
+        self.assertEqual(saved, [{7: {"PART-1": 40.0}}, {7: {"PART-1": 15.0}}])
 
     def test_frontend_tab_activation_uses_file_version(self):
         source = (Path(__file__).resolve().parents[1] / "static" / "modules" / "main_preview_v2.js").read_text(encoding="utf-8")

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import uuid
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from urllib.parse import quote
 
@@ -14,6 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
+from openpyxl.utils.datetime import to_excel
 from pydantic import BaseModel, Field
 
 from .. import database as db
@@ -23,6 +26,7 @@ from ..models import UpdateMoqRequest
 from ..services.main_negative_format import main_file_download_bytes
 from ..services.main_preview import _format_cell_value, get_main_preview_json_bytes
 from ..services.main_reader import (
+    create_main_cell_resolver,
     find_legacy_snapshot_stock_fixes,
     read_moq,
     read_stock,
@@ -459,6 +463,8 @@ class EditCellRequest(BaseModel):
     # 畫面上這列的料號、這欄（含）以左的欄標題 {欄號: 文字}；用來確認座標沒有因插欄 / 刪欄而指到別格
     expected_part: str | None = None
     expected_headers: dict[int, str] = Field(default_factory=dict)
+    # 復原用：上次修改回應的 undo 原樣送回，此時不看 value
+    undo: str = ""
 
 
 class UpdateVendorRequest(BaseModel):
@@ -711,6 +717,97 @@ def _cell_moved(ws, req: EditCellRequest) -> bool:
     return False
 
 
+def _raw_cell_value(value) -> list | None:
+    """儲存格原始值轉成可存成 JSON 的 [型別, 值]；不支援的型別回 None。"""
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return ["raw", value]
+    for kind in (datetime, date, time):  # datetime 也是 date，要先比
+        if isinstance(value, kind):
+            return [kind.__name__, value.isoformat()]
+    return None
+
+
+def _comparable(value) -> str:
+    """存檔再讀回後仍相同的寫法：日期格式的數字會讀成日期，小數尾數會少幾位。"""
+    if value is None or value == "":
+        return ""
+    if isinstance(value, (date, time, timedelta)):
+        value = to_excel(value)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return f"n{int(value)}" if float(value).is_integer() else f"n{value:.11g}"
+    return f"{type(value).__name__}:{value if isinstance(value, (str, bool)) else ''}"
+
+
+def _row_state(ws, row: int) -> str:
+    """這列加上第 1 列標題的內容指紋；插欄、刪欄、新增批次或改數字都會變。"""
+    parts = []
+    for r in (1, row):
+        values = [_comparable(cell.value) for cell in ws[r]]
+        while values and not values[-1]:
+            values.pop()
+        parts.append(values)
+    return hashlib.md5(json.dumps(parts, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _undo_token(ws, row: int, before: dict, stock: list | None) -> str:
+    """這次改到的每一格（含重算的結餘）原始值；空字串代表無法復原。用文字傳，避免瀏覽器改到精度。"""
+    cells = []
+    for col in range(1, ws.max_column + 1):
+        old = before.get(col)
+        new = ws.cell(row=row, column=col).value
+        if type(old) is type(new) and old == new:
+            continue
+        raw = _raw_cell_value(old)
+        if raw is None:
+            return ""
+        cells.append([col, *raw])
+    return json.dumps(
+        {"row": row, "sheet": ws.title, "cells": cells, "state": _row_state(ws, row), "stock": stock},
+        ensure_ascii=False,
+    )
+
+
+def _apply_undo(ws, req: EditCellRequest) -> tuple[list[int], list | None]:
+    """把上次改到的格子全部寫回原始值；之後有人再改過這列就拒絕，避免留下對不起來的結餘。"""
+    try:
+        data = json.loads(req.undo)
+        parsers = {"datetime": datetime, "date": date, "time": time}
+        restored = {
+            int(col): value if kind == "raw" else parsers[kind].fromisoformat(value)
+            for col, kind, value in data["cells"]
+        }
+        state, stock, target = data["state"], data["stock"], (data["row"], data["sheet"])
+        if stock is not None:
+            stock = [str(stock[0]), float(stock[1]), float(stock[2])]
+        if restored and min(restored) < 1:
+            raise ValueError("col")
+    except (ValueError, KeyError, TypeError, IndexError) as exc:
+        raise HTTPException(400, "復原資料格式錯誤") from exc
+    if target != (req.row, ws.title) or _row_state(ws, req.row) != state:
+        raise HTTPException(409, "這列或欄標題後來又有變動，沒有復原，請重新整理主檔預覽確認")
+    for col, value in restored.items():
+        ws.cell(row=req.row, column=col).value = value
+    return sorted(restored), stock
+
+
+def _numeric_cell_value(ws, *, row: int, col: int):
+    """公式格現算出數字，其他原樣回傳。"""
+    value = ws.cell(row=row, column=col).value
+    if not (isinstance(value, str) and value.strip().startswith("=")):
+        return value
+    max_row, max_col = ws.max_row, ws.max_column
+    resolver = create_main_cell_resolver(
+        lambda r, c: ws.cell(row=r + 1, column=c + 1).value if 0 <= r < max_row and 0 <= c < max_col else None,
+    )
+    return resolver(row - 1, col - 1)
+
+
+def _undo_display(cell):
+    if cell.value is None or isinstance(cell.value, (int, float)):
+        return cell.value
+    return _format_cell_value(cell.value, cell.number_format)
+
+
 @router.patch("/main-file/cell")
 @serialized_main_file_write
 def edit_main_cell(req: EditCellRequest):
@@ -734,14 +831,15 @@ def edit_main_cell(req: EditCellRequest):
     cell = ws.cell(row=req.row, column=req.col)
     old_value = cell.value
 
-    # 嘗試轉數字，否則存字串
-    new_value = req.value.strip()
-    try:
-        new_value = float(new_value)
-        if new_value == int(new_value):
-            new_value = int(new_value)
-    except (ValueError, TypeError):
-        pass
+    if not req.undo:
+        # 嘗試轉數字，否則存字串
+        new_value = req.value.strip()
+        try:
+            new_value = float(new_value)
+            if new_value == int(new_value):
+                new_value = int(new_value)
+        except (ValueError, TypeError):
+            pass
 
     snapshot = db.get_snapshot()
     snapshot_stock = {
@@ -750,21 +848,54 @@ def edit_main_cell(req: EditCellRequest):
         if str(part).strip()
     }
 
+    row_before = {c.column: c.value for c in ws[req.row]}
+    if req.undo:
+        # 直接寫回當時的內容，不重算：原本的結餘不一定剛好等於重算結果
+        try:
+            restored_cols, stock = _apply_undo(ws, req)
+        except HTTPException:
+            wb.close()
+            raise
+        new_value = cell.value
+        recalc_result = {
+            "affected_cells": [
+                {"row": req.row, "col": col, "value": _undo_display(ws.cell(row=req.row, column=col))}
+                for col in restored_cols if col != req.col
+            ],
+            "recalculated": stock is not None,
+        }
+        if stock is not None and abs(snapshot_stock.get(stock[0], float("inf")) - stock[2]) < 1e-6:
+            recalc_result.update(part_number=stock[0], current_stock=stock[1])
+    else:
+        cell.value = _main_cell_write_value(ws, row=req.row, col=req.col, value=new_value)
+        try:
+            recalc_result = recalc_batch_balances_for_cell(
+                ws,
+                row=req.row,
+                col=req.col,
+                snapshot_stock=snapshot_stock,
+            )
+        except ValueError as exc:
+            wb.close()
+            raise HTTPException(400, f"沒有儲存：{exc}") from exc
     backup_main_file(main_path, str(BACKUP_DIR))
-    cell.value = _main_cell_write_value(ws, row=req.row, col=req.col, value=new_value)
-    recalc_result = recalc_batch_balances_for_cell(
-        ws,
-        row=req.row,
-        col=req.col,
-        snapshot_stock=snapshot_stock,
-    )
     _save_workbook_atomically(wb, main_path)
     supplement_sync = _sync_supplement_from_main_cell(
         ws,
         row=req.row,
         col=req.col,
-        value=cell.value,
+        value=_numeric_cell_value(ws, row=req.row, col=req.col) if req.undo else cell.value,
     )
+    undo = ""
+    if not req.undo:
+        part = str(recalc_result.get("part_number") or "").strip().upper()
+        after = recalc_result.get("current_stock")
+        stock = None
+        if recalc_result.get("recalculated"):
+            # 庫存快照也要能改回去；當時沒有快照值就留 0，復原時會改讀主檔
+            known = part in snapshot_stock and after is not None
+            stock = [part, snapshot_stock[part], float(after)] if known else ["", 0, 0]
+        undo = _undo_token(ws, req.row, row_before, stock)
     try:
         from ..services.merge_to_main import PART_COL
         edited_part = str(ws.cell(row=req.row, column=PART_COL).value or "").strip().upper()
@@ -796,12 +927,14 @@ def edit_main_cell(req: EditCellRequest):
     db.log_activity(
         "主檔編輯",
         f"[{req.sheet or 'Sheet1'}] R{req.row}C{req.col}: {old_value} → {new_value}"
+        + ("（復原）" if req.undo else "")
         + (f"（料號 {edited_part}）" if edited_part else ""),
     )
     return {
         "ok": True,
         "old_value": str(old_value or ""),
-        "new_value": str(new_value),
+        "new_value": "" if new_value is None else str(new_value),
+        "undo": undo,
         "affected_cells": recalc_result.get("affected_cells") or [],
         "supplement_synced": supplement_sync["supplement_synced"],
         "st_inventory_synced": supplement_sync["st_inventory_synced"],
