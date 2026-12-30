@@ -30,7 +30,7 @@ from ..services.inventory_restore_guard import (
     is_count_protected_record, COUNT_HISTORY_MESSAGE, get_count_absorbed_record_ids,
 )
 from ..services.merge_to_main import backup_main_file
-from ..services.main_file_lock import serialized_main_file_write
+from ..services.inventory_count_lock import main_file_write_unless_counting
 from ..services.main_event_rollback import PreciseRollbackUnavailable
 from ..services.st_reconcile import _restore_main_from_backup
 from ..services.merge_drafts import rebuild_merge_drafts
@@ -321,7 +321,7 @@ async def preview_add_defectives(batch_id: int, file: UploadFile = File(...)):
 
 
 @router.post("/import-confirm")
-@serialized_main_file_write
+@main_file_write_unless_counting
 def confirm_defectives(req: DefectiveImportConfirmRequest):
     """確認不良品 preview 後，正式扣帳並建立/追加批次。"""
     if not req.items:
@@ -368,7 +368,7 @@ def confirm_defectives(req: DefectiveImportConfirmRequest):
 
 
 @router.post("/import")
-@serialized_main_file_write
+@main_file_write_unless_counting
 def import_defectives(file: UploadFile = File(...)):
     """匯入副檔格式的不良品 Excel → 自動扣主檔庫存 + 建立批次紀錄。"""
     if not file.filename:
@@ -444,7 +444,7 @@ def import_defectives(file: UploadFile = File(...)):
 
 
 @router.post("/batches/{batch_id}/add")
-@serialized_main_file_write
+@main_file_write_unless_counting
 def add_item_to_batch(batch_id: int, file: UploadFile = File(...)):
     """對已存在的批次追加不良品項目（解析 Excel + 扣主檔）。"""
     target_batch = _get_defective_batch(batch_id)
@@ -548,7 +548,7 @@ async def preview_model_overrun(req: OverrunDeductionRequest):
 
 
 @router.post("/overrun")
-@serialized_main_file_write
+@main_file_write_unless_counting
 def create_model_overrun(req: OverrunDeductionRequest):
     """依機種與多打 pcs 建立一筆可回復的加工多打扣帳批次。"""
     main_path = _require_main_path()
@@ -651,7 +651,7 @@ async def preview_overrun_detail_import(file: UploadFile = File(...)):
 
 
 @router.post("/overrun/import-confirm")
-@serialized_main_file_write
+@main_file_write_unless_counting
 def confirm_overrun_detail_import(req: OverrunImportConfirmRequest):
     """確認加工多打明細缺漏料號處理後，正式扣帳。"""
     if not req.items:
@@ -751,7 +751,7 @@ def confirm_overrun_detail_import(req: OverrunImportConfirmRequest):
 
 
 @router.post("/overrun/import")
-@serialized_main_file_write
+@main_file_write_unless_counting
 def import_overrun_detail(file: UploadFile = File(...)):
     """匯入加工廠提供的多打扣帳明細，直接依料號數量扣主檔。"""
     if not file.filename:
@@ -837,7 +837,7 @@ def import_overrun_detail(file: UploadFile = File(...)):
 
 
 @router.post("/replay-after-rollback")
-@serialized_main_file_write
+@main_file_write_unless_counting
 def replay_after_rollback(req: DefectiveReplayRequest):
     main_path = _require_main_path()
     cutoff = str(req.cutoff or "").strip()
@@ -857,7 +857,7 @@ def delete_batch(batch_id: int):
     return _delete_batch_with_history(batch_id)
 
 
-@serialized_main_file_write
+@main_file_write_unless_counting
 def _delete_batch_with_history(batch_id: int):
     # 先取出該批次的所有紀錄，用來回寫主檔
     batches = db.get_defective_batches()

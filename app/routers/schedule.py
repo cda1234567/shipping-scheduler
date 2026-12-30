@@ -57,7 +57,11 @@ from ..services.dispatch_pipeline import (
     rollback_dispatch_sessions as _rollback_dispatch_sessions,
     precise_rollback_dispatch_session as _precise_rollback_dispatch_session,
 )
-from ..services.inventory_count_lock import INVENTORY_COUNT_LOCKED_MESSAGE, get_inventory_count_lock
+from ..services.inventory_count_lock import (
+    INVENTORY_COUNT_LOCKED_MESSAGE,
+    get_inventory_count_lock,
+    main_file_write_unless_counting,
+)
 from ..services.inventory_restore_guard import ensure_dispatch_rollback_allowed
 from ..services.main_file_lock import serialized_main_file_write
 from ..services.dispatch_precise_rollback import PRECISE_ROLLBACK_LOG_ACTION, evaluate_precise_rollback
@@ -2261,6 +2265,7 @@ def get_all_decisions_api():
 # ── Supplement (post-dispatch) ────────────────────────────────────────────────
 
 @router.post("/schedule/supplement-part")
+@main_file_write_unless_counting
 def supplement_part(req: SupplementPartRequest):
     """寫入後補料：直接對主檔指定料號新增一欄補料庫存。"""
     main_path = str(db.get_setting("main_file_path") or "").strip()

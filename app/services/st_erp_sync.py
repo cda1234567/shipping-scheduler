@@ -12,7 +12,7 @@ import threading
 
 from .. import database as db
 from . import erp_stock
-from .inventory_count_lock import get_inventory_count_lock
+from .inventory_count_lock import INVENTORY_COUNT_LOCKED_MESSAGE, get_inventory_count_lock
 from .local_time import local_now
 from .st_inventory import ST_SOURCE_ERP, apply_st_inventory_snapshot
 
@@ -97,6 +97,8 @@ def sync_st_inventory_from_erp(actor: str = ERP_ACTOR) -> dict:
         ware_id = str(data.get("ware_id") or "")
         ware_name = str(data.get("ware_name") or "").strip()
         label = f"正航 ERP（ST 倉 {ware_id}{' ' + ware_name if ware_name else ''}）"
+        if get_inventory_count_lock():  # 讀正航要好幾秒，期間可能有人開始盤點
+            raise _fail(INVENTORY_COUNT_LOCKED_MESSAGE, record=False)
         result = apply_st_inventory_snapshot(
             stock,
             descriptions,

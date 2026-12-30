@@ -28,7 +28,7 @@ from .. import database as db
 from ..config import BACKUP_DIR
 from .dispatch_precise_rollback import norm_header
 from .local_time import local_now
-from .main_file_lock import serialized_main_file_write
+from .inventory_count_lock import main_file_write_unless_counting
 
 CODE_CHANGE_LOG_ACTION = "completed_code_changed"
 _CODE_RE = re.compile(r"^[0-9]+-[0-9]+$")
@@ -218,7 +218,7 @@ def _restore_main(backup_path: str, main_path: str) -> None:
     _restore_main_from_backup(backup_path, main_path)
 
 
-@serialized_main_file_write
+@main_file_write_unless_counting
 def change_completed_order_code(order_id: int, new_code, *, force: bool = False,
                                 backup_dir: str | None = None) -> dict:
     order = db.get_order(int(order_id))

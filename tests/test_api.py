@@ -4401,6 +4401,13 @@ class ApiTests(unittest.TestCase):
         })
         mock_update.assert_called_once_with(enabled=False, hour=4, minute=30, keep_count=7)
 
+    def test_inventory_count_lock_blocks_database_restore(self):
+        with patch("main.get_inventory_count_lock", return_value={"id": 7, "status": "active"}), \
+             patch("app.routers.system.db_backup.restore_database_backup") as restore:
+            response = self.client.post("/api/system/db-backups/restore", json={"backup_name": "x.db"})
+        self.assertEqual(response.status_code, 423)
+        restore.assert_not_called()
+
     def test_restore_database_backup_clears_main_data_cache(self):
         from app.routers import main_file
         with patch("app.routers.system.db_backup.restore_database_backup", return_value={}), \

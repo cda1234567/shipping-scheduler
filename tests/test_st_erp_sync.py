@@ -3,6 +3,8 @@ from __future__ import annotations
 import sqlite3
 import unittest
 from contextlib import contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from fastapi import FastAPI
@@ -124,6 +126,30 @@ class SyncFailureTests(ErpSyncBase):
         self.assertIn("無法連線 ERP", str(ctx.exception))
         self.assert_untouched()
         self.assertIn("無法連線 ERP", db.get_setting("st_inventory_last_sync_error"))
+
+    def test_count_started_while_reading_erp_keeps_everything(self):
+        self.seed()
+        def read_erp(**_kwargs):
+            db.start_inventory_count_session(cutoff_at="2026-12-29")
+            return {"rows": [{"part_number": f"P-{i}", "name": "", "quantity": 99} for i in range(10)]}
+        with patch.object(st_erp_sync.erp_stock, "get_st_stock", side_effect=read_erp):
+            with self.assertRaisesRegex(st_erp_sync.StErpSyncError, "盤點進行中"):
+                st_erp_sync.sync_st_inventory_from_erp()
+        self.assert_untouched()
+
+    def test_count_started_while_parsing_upload_keeps_everything(self):
+        self.seed()
+        app = FastAPI()
+        app.include_router(system_router.router)
+
+        def parse(_path):
+            db.start_inventory_count_session(cutoff_at="2026-12-29")
+            return {"stock": {"P-1": 99.0}, "descriptions": {}, "part_count": 1, "sheet_name": "x"}
+        with TemporaryDirectory() as folder, patch.object(system_router, "ST_INVENTORY_DIR", Path(folder)), \
+                patch.object(system_router, "parse_st_inventory_file", side_effect=parse):
+            response = TestClient(app).post("/system/st-inventory/upload", files={"file": ("x.xlsx", b"x")})
+        self.assertEqual(response.status_code, 423)
+        self.assert_untouched()
 
     def test_unexpected_exception_keeps_everything(self):
         self.seed()

@@ -9,7 +9,7 @@ from fastapi import HTTPException
 from .. import database as db
 from .bom_quantity import build_effective_components
 from .main_reader import read_moq
-from .main_file_lock import serialized_main_file_write
+from .inventory_count_lock import main_file_write_unless_counting
 from .main_reconcile import verify_main_write
 from .merge_to_main import (
     merge_order_batches_to_main,
@@ -928,7 +928,7 @@ def build_dispatch_rollback_availability(orders: list[dict]) -> dict[int, dict]:
     return availability
 
 
-@serialized_main_file_write
+@main_file_write_unless_counting
 def rollback_dispatch_sessions(sessions: list[dict]) -> dict:
     if not sessions:
         raise HTTPException(400, "找不到可反悔的發料紀錄")
@@ -1040,7 +1040,7 @@ def rollback_dispatch_sessions(sessions: list[dict]) -> dict:
     }
 
 
-@serialized_main_file_write
+@main_file_write_unless_counting
 def precise_rollback_dispatch_session(session: dict, *, backup_dir: str) -> dict:
     """只撤銷這一筆發料的主檔欄位（尾端刪欄，否則歸零 + 重算後續結餘），其他資料全部保留。
 
@@ -1141,7 +1141,7 @@ def _ensure_plan_still_pending(plan: DispatchPlan) -> None:
 
 # 整段都拿著副檔鎖：主檔已扣料、訂單或副檔還沒標成已發料的空窗內，若有人儲存副檔，
 # 會把正在寫入的單重複扣料，或當成失效副檔刪掉。
-@serialized_main_file_write
+@main_file_write_unless_counting
 @serialized_draft_files
 def commit_dispatch_plan(
     plan: DispatchPlan,

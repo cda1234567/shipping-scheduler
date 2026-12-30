@@ -403,6 +403,55 @@ class DeferredDraftFilesTests(unittest.TestCase):
         self.assertEqual([cells[0][8], cells[1][8]], ["1-1", 5])
         return cells
 
+    def assert_count_started_while_waiting_blocks(self, request):
+        """排隊等主檔時有人開始盤點，輪到時不能再寫。"""
+        before = self.main_path.read_bytes()
+        with ThreadPoolExecutor(1) as pool, patch.object(main_file, "BACKUP_DIR", self.directory / "backups"), \
+                patch.object(defectives, "BACKUP_DIR", self.directory / "backups"), \
+                patch.object(schedule, "BACKUP_DIR", self.directory / "backups"):
+            with main_file_lock._MAIN_FILE_WRITE_LOCK:
+                waiting = pool.submit(request)
+                self.assertFalse(wait([waiting], timeout=0.5).done)
+                db.start_inventory_count_session(cutoff_at="2026-12-29")
+            error = waiting.exception(30)
+        self.assertEqual(getattr(error, "status_code", None), 423, error)
+        self.assertIn("盤點進行中", error.detail)
+        self.assertEqual(self.main_path.read_bytes(), before)
+
+    def test_count_blocks_waiting_supplement(self):
+        from app.models import SupplementPartRequest
+        self.assert_count_started_while_waiting_blocks(lambda: schedule.supplement_part(
+            SupplementPartRequest(part_number="PART-1", supplement_qty=5)))
+
+    def test_count_blocks_waiting_cell_edit(self):
+        self.assert_count_started_while_waiting_blocks(lambda: main_file.edit_main_cell(
+            main_file.EditCellRequest(row=2, col=4, value="x")))
+
+    def test_count_blocks_waiting_defective(self):
+        from app.models import DefectiveImportConfirmRequest
+        self.assert_count_started_while_waiting_blocks(lambda: defectives.confirm_defectives(DefectiveImportConfirmRequest(
+            source_filename="x.xlsx", items=[{"source_row": 5, "part_number": "PART-1", "defective_qty": 3}])))
+
+    def test_count_blocks_waiting_dispatch(self):
+        self.defer()
+        plan = self.draft_plan()
+        self.assert_count_started_while_waiting_blocks(lambda: commit_dispatch_plan(
+            plan, backup_dir=str(self.directory), execute_dispatcher=lambda *a, **k: self.fail("不可寫入")))
+        self.assertEqual(db.get_order(self.first)["status"], "merged")
+
+    def test_write_already_started_finishes_when_count_starts(self):
+        from app.services.inventory_count_lock import main_file_write_unless_counting
+        inner = main_file_write_unless_counting(lambda: "done")
+
+        @main_file_write_unless_counting
+        def outer():
+            db.start_inventory_count_session(cutoff_at="2026-12-29")
+            return inner()  # 同一筆寫入的後半段（例如失敗後還原）不能被擋
+
+        self.assertEqual(outer(), "done")
+        with self.assertRaises(HTTPException):
+            inner()
+
     def test_cell_edit_does_not_erase_main_write(self):
         cells = self.change_main_during_write(lambda: main_file.edit_main_cell(main_file.EditCellRequest(
             row=2, col=4, value="新品名", expected_part="PART-1", expected_headers={1: "料號", 4: "品名"})))

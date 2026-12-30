@@ -37,7 +37,7 @@ from ..services.main_reader import (
 from ..services.local_time import local_now
 import re as _re_main
 from ..services.main_file_recalc import find_batch_col_for_cell, recalc_batch_balances_for_cell
-from ..services.main_file_lock import serialized_main_file_write
+from ..services.inventory_count_lock import main_file_write_unless_counting
 from ..services.main_file_rollover import rollover_main_file
 from ..services.merge_to_main import _save_workbook_atomically
 
@@ -90,7 +90,7 @@ from ..snapshot_sync import refresh_snapshot_from_main
 router = APIRouter()
 
 
-@serialized_main_file_write
+@main_file_write_unless_counting
 def _backup_and_update_vendor(main_path: str, part_number: str, vendor: str) -> dict:
     backup_main_file(main_path, str(BACKUP_DIR))
     return update_vendor(main_path, part_number, vendor)
@@ -139,7 +139,7 @@ def _repair_legacy_snapshot_if_needed(main_path: str, snapshot: dict[str, dict])
 
 
 @router.post("/main-file/upload")
-@serialized_main_file_write
+@main_file_write_unless_counting
 def upload_main_file(file: UploadFile = File(...)):
     ext = Path(file.filename or "").suffix.lower()
     if ext not in {".xlsx", ".xls", ".xlsm"}:
@@ -170,7 +170,7 @@ def upload_main_file(file: UploadFile = File(...)):
 
 
 @router.post("/main-file/snapshot")
-@serialized_main_file_write
+@main_file_write_unless_counting
 def set_snapshot():
     """把目前主檔重新設成缺料計算的快照基準。"""
     main_path = db.get_setting("main_file_path")
@@ -833,7 +833,7 @@ def _undo_display(cell):
 
 
 @router.patch("/main-file/cell")
-@serialized_main_file_write
+@main_file_write_unless_counting
 def edit_main_cell(req: EditCellRequest):
     """修改主檔指定 cell 的值（自動備份）。"""
     main_path = db.get_setting("main_file_path")

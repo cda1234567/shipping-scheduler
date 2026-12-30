@@ -23,7 +23,11 @@ from ..services.edit_auth import (
 )
 from ..services import db_backup
 from ..services.local_time import local_now
-from ..services.main_file_lock import serialized_main_file_write
+from ..services.inventory_count_lock import (
+    INVENTORY_COUNT_LOCKED_MESSAGE,
+    get_inventory_count_lock,
+    main_file_write_unless_counting,
+)
 from ..services.server_downloads import is_server_download_available, user_download_file_response
 from ..services.st_package_breakdowns import (
     build_missing_moq_package_rows,
@@ -91,6 +95,8 @@ async def upload_st_inventory(file: UploadFile = File(...)):
         dest.unlink(missing_ok=True)
         raise HTTPException(400, f"ST 庫存解析失敗：{error}") from error
 
+    if get_inventory_count_lock():  # 上傳和解析期間可能有人開始盤點
+        raise HTTPException(423, INVENTORY_COUNT_LOCKED_MESSAGE)
     filename = file.filename or dest.name
     applied = apply_st_inventory_snapshot(
         parsed["stock"],
@@ -208,7 +214,7 @@ async def run_database_backup():
 
 
 @router.post("/system/db-backups/restore")
-@serialized_main_file_write  # 寫主檔或盤點提交到一半時不能換掉資料庫
+@main_file_write_unless_counting  # 寫主檔到一半不能換掉資料庫；盤點中換掉會讓盤點紀錄和鎖定消失
 def restore_database_backup(req: DatabaseBackupRestoreRequest):
     try:
         result = db_backup.restore_database_backup(req.backup_name)
