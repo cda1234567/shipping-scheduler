@@ -91,7 +91,7 @@ class FakeTransferCursor:
             self.rows = sorted({(d, p) for d, p, wo, wi, q in self.d["lines"]
                                 if wo == st and wi == gl and d >= start and p in parts})
         else:
-            after, st, gl, gl2, st2 = params
+            after, st, gl, gl2, st2, *_excluded = params
             agg = {}
             for d, p, wo, wi, q in self.d["lines"]:
                 if d > after and ((wo == st and wi == gl) or (wo == gl2 and wi == st2)):

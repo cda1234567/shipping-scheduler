@@ -24,6 +24,7 @@
 一鍵調撥另依一般料 001／客供料 -TAB 002 → 015 分配，兩種料沿用相同 FIFO 與網站紀錄規則。
 一鍵調撥的各批需求改用最新主檔該批批次碼欄數量（實際扣帳量，同批次多組三欄加總），料號範圍仍為發料扣過 ST 的料；
 compute() 的待調撥維持用網站扣 ST 量。
+erp_transfer_exclusions 清單內的調撥單號，結算日與調撥量都不算。
 不會寫入正航，只用唯讀帳號查 comProdRec。
 """
 from __future__ import annotations
@@ -36,6 +37,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .. import database as db
 from . import erp_stock, low_stock, part_conversion
+from .erp_transfer_exclusions import exclusion_sql
 
 logger = logging.getLogger(__name__)
 
@@ -312,14 +314,15 @@ def _from_yyyymmdd(v: Any) -> Optional[date]:
 def detect_settle_date(conn, parts: List[str], start: date, st: str, gl: str) -> Optional[date]:
     """截止批次的料「實際調撥的那天」：start（含）以後 001→015 調撥單上出現最多這些料號的日期（同數取較晚）。"""
     counts: Dict[int, set] = {}
+    skip_sql, skip_bills = exclusion_sql()
     cur = conn.cursor()
     for i in range(0, len(parts), IN_CHUNK):
         chunk = parts[i:i + IN_CHUNK]
         cur.execute(
             "SELECT BillDate, ProdID FROM comProdRec WITH (NOLOCK) "
-            "WHERE Flag = 400 AND WareOut = %s AND WareID = %s AND BillDate >= %s "
-            f"AND ProdID IN ({','.join(['%s'] * len(chunk))}) GROUP BY BillDate, ProdID",
-            (st, gl, _yyyymmdd(start), *chunk),
+            "WHERE Flag = 400 AND WareOut = %s AND WareID = %s AND BillDate >= %s"
+            f"{skip_sql} AND ProdID IN ({','.join(['%s'] * len(chunk))}) GROUP BY BillDate, ProdID",
+            (st, gl, _yyyymmdd(start), *skip_bills, *chunk),
         )
         for bill_date, prod in cur.fetchall():
             counts.setdefault(int(bill_date), set()).add(str(prod or "").strip().upper())
@@ -331,13 +334,14 @@ def detect_settle_date(conn, parts: List[str], start: date, st: str, gl: str) ->
 
 def query_transfers(conn, after: date, st: str, gl: str) -> Dict[str, float]:
     """after（不含）以後的淨調撥：001→015 為正、015→001 退回為負。{正航料號大寫: 量}"""
+    skip_sql, skip_bills = exclusion_sql()
     cur = conn.cursor()
     cur.execute(
         "SELECT ProdID, WareOut, SUM(Quantity) FROM comProdRec WITH (NOLOCK) "
         "WHERE Flag = 400 AND BillDate > %s "
-        "AND ((WareOut = %s AND WareID = %s) OR (WareOut = %s AND WareID = %s)) "
-        "GROUP BY ProdID, WareOut",
-        (_yyyymmdd(after), st, gl, gl, st),
+        "AND ((WareOut = %s AND WareID = %s) OR (WareOut = %s AND WareID = %s))"
+        f"{skip_sql} GROUP BY ProdID, WareOut",
+        (_yyyymmdd(after), st, gl, gl, st, *skip_bills),
     )
     out: Dict[str, float] = {}
     for prod, ware_out, qty in cur.fetchall():

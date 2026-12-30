@@ -22,6 +22,7 @@ from .. import database as db
 from . import erp_stock, main_reader
 from .customer_supplied import is_customer_supplied
 from .erp_stock import ErpError, ErpUnavailable
+from .erp_transfer_exclusions import exclusion_sql
 from .local_time import local_now
 
 logger = logging.getLogger("low_stock")
@@ -469,13 +470,16 @@ def _erp_session() -> Iterator[Any]:
 
 
 def _query_usage(conn, ware_id: str, start: date, end: date, parts: Optional[List[str]] = None) -> Dict[str, Tuple[float, int]]:
-    """ST 倉淨領用量與單據數：轉出至委外倉(400) + 銷貨出庫(500/501)。負數為沖銷，須帶正負號加總。"""
+    """ST 倉淨領用量與單據數：轉出至委外倉(400) + 銷貨出庫(500/501)。負數為沖銷，須帶正負號加總。
+
+    erp_transfer_exclusions 清單內的調撥單號不算（只排除 Flag 400，銷貨不受影響）。"""
+    skip_sql, skip_bills = exclusion_sql()
     base = (
         "SELECT ProdID, SUM(Quantity), COUNT(DISTINCT BillNO) FROM comProdRec "
         "WHERE BillDate >= %s AND BillDate <= %s "
-        "AND ((Flag = 400 AND WareOut = %s) OR (Flag IN (500, 501) AND WareID = %s))"
+        f"AND ((Flag = 400 AND WareOut = %s{skip_sql}) OR (Flag IN (500, 501) AND WareID = %s))"
     )
-    head = (_yyyymmdd(start), _yyyymmdd(end), ware_id, ware_id)
+    head = (_yyyymmdd(start), _yyyymmdd(end), ware_id, *skip_bills, ware_id)
     result: Dict[str, Tuple[float, int]] = {}
     cur = conn.cursor()
     batches: List[Optional[List[str]]] = list(_chunks(parts)) if parts is not None else [None]
