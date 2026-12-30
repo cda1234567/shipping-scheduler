@@ -1,4 +1,4 @@
-"""v2026.12.30.7：RM-20261230001 / RM-20261230002 不計入待調撥、一鍵調撥、低庫存領用量。
+"""RM-20261230001～RM-20261230004 不計入待調撥、一鍵調撥、低庫存領用量。
 
 用記憶體 SQLite 實際執行產品的 SQL（%s → ?），不連正航。
 """
@@ -47,8 +47,8 @@ class TransferBillExclusionTests(unittest.TestCase):
     def add(self, bill, part, qty, out="001", into="015", day=20261230, flag=400):
         self.raw.execute("INSERT INTO comProdRec VALUES(?,?,?,?,?,?,?)", (flag, bill, day, part, out, into, qty))
 
-    def test_list_is_exactly_two_bills(self):
-        self.assertEqual(ex.EXCLUDED_TRANSFER_BILLS, (BILL_1, BILL_2))
+    def test_list_is_exactly_four_bills(self):
+        self.assertEqual(ex.EXCLUDED_TRANSFER_BILLS, (BILL_1, BILL_2, "RM-20261230003", "RM-20261230004"))
 
     def test_empty_list_adds_no_condition(self):
         self.add(BILL_1, "P", 5)
@@ -61,8 +61,8 @@ class TransferBillExclusionTests(unittest.TestCase):
         self.add(BILL_1, "P", 1000)
         self.add(BILL_1, "P", 300, out="015", into="001")
         self.add(BILL_2, "Q", 700, out="015", into="001")
-        self.add("RM-20261230003", "P", 40)                          # 同一天的其他單照算
-        self.add("RM-20261230004", "P", 10, out="015", into="001")   # 其他退回照算
+        self.add("RM-20261230901", "P", 40)                          # 同一天的其他單照算
+        self.add("RM-20261230902", "P", 10, out="015", into="001")   # 其他退回照算
         self.assertEqual(spt.query_transfers(self.conn, date(2026, 12, 1), "001", "015"), {"P": 30})
 
     def test_detect_settle_date_ignores_listed_bills(self):
@@ -74,15 +74,15 @@ class TransferBillExclusionTests(unittest.TestCase):
         start = date(2026, 12, 1)
         self.assertEqual(spt.detect_settle_date(self.conn, parts, start, "001", "015"), date(2026, 12, 10))
         # 同一天有其他調撥單時，那一天仍可成為結算日
-        self.add("RM-20261230003", "P", 1)
-        self.add("RM-20261230003", "Q", 1)
+        self.add("RM-20261230901", "P", 1)
+        self.add("RM-20261230901", "Q", 1)
         self.assertEqual(spt.detect_settle_date(self.conn, parts, start, "001", "015"), date(2026, 12, 30))
 
     def test_low_stock_usage_skips_transfer_but_keeps_sales(self):
         self.add(BILL_1, "P", 1000)
         self.add(BILL_2, "P", 500)
         self.add(BILL_2, "ONLY-EXCLUDED", 9)
-        self.add("RM-20261230003", "P", 40)
+        self.add("RM-20261230901", "P", 40)
         self.add("ST-1", "P", 7, out="", into="001", flag=500)
         self.add("ST-2", "P", 3, out="", into="001", flag=501)
         self.add(BILL_1, "P", 2, out="", into="001", flag=500)  # 同號銷貨也不排除：條件只套在 Flag 400
@@ -118,8 +118,8 @@ class TransferBillExclusionTests(unittest.TestCase):
         self.add(BILL_1, "CUT", 1)  # 若沒排除，結算日會被拉到 12/30
         self.add(BILL_1, "P", 60)
         self.add(BILL_2, "T-TAB", 45, out="002")
-        self.add("RM-20261230003", "P", 30)
-        self.add("RM-20261230003", "T-TAB", 5, out="002")
+        self.add("RM-20261230901", "P", 30)
+        self.add("RM-20261230901", "T-TAB", 5, out="002")
 
     def _start(self, patches):
         for p in patches:
